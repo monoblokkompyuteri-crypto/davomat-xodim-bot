@@ -4,10 +4,14 @@ O'qituvchilar davomati Telegram boti (geo joylashuv asosida).
 - O'qituvchi tugma orqali joylashuv yuboradi -> bot maktab binosigacha masofani hisoblaydi.
 - Radius ichida (standart 30 m): 🟢 "Siz bino ichidasiz" + tasdiqlash tugmasi.
 - Radiusdan tashqarida: 🔴 "Siz bino ichida emassiz".
-- Admin: bino joylashuvi (avtomatik yoki qo'lda), radius, ish vaqti, bugungi hisobot, Excel hisobot.
+- Har bir xodimning shaxsiy haftalik ish jadvali (dars yuklamasiga qarab).
+- Jonli joylashuv (Live Location) orqali ish vaqtida hududdan chiqib ketishni nazorat qilish.
+- Admin: bino joylashuvi, radius, umumiy ish vaqti, xodim jadvali, keldi-ketdini tahrirlash,
+  bugungi hisobot, Excel hisobot.
 """
 import asyncio
 import io
+import json
 import logging
 import math
 import os
@@ -35,8 +39,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 DB_PATH = os.getenv("DB_PATH", "davomat.db")
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tashkent"))
-CONFIRM_TIMEOUT = 120          # joylashuvdan keyin tasdiqlash uchun soniya
-NOTIFY_ADMINS = os.getenv("NOTIFY_ADMINS", "0") == "1"
+CONFIRM_TIMEOUT = 120                                   # tasdiqlash tugmasi amal qilish vaqti (soniya)
+NOTIFY_ADMINS = os.getenv("NOTIFY_ADMINS", "0") == "1"  # har bir keldi/ketdi adminga yuborilsinmi
+EXIT_BUFFER = int(os.getenv("EXIT_BUFFER", "15"))       # GPS tebranishi uchun qo'shimcha metr
 
 DEFAULTS = {
     "radius": "30",
@@ -50,6 +55,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("davomat")
 
 # ----------------------------- MA'LUMOTLAR BAZASI -----------------------------
+_db_dir = os.path.dirname(DB_PATH)
+if _db_dir:
+    os.makedirs(_db_dir, exist_ok=True)
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -61,7 +69,21 @@ CREATE TABLE IF NOT EXISTS attendance(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, day TEXT,
     check_in TEXT, in_dist REAL, check_out TEXT, out_dist REAL,
     early_exit INTEGER DEFAULT 0, UNIQUE(user_id, day));
+CREATE TABLE IF NOT EXISTS zone_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, day TEXT,
+    left_at TEXT, back_at TEXT, max_dist REAL);
 """)
+
+
+def _add_column(table, col, decl):
+    if col not in [r["name"] for r in db.execute(f"PRAGMA table_info({table})")]:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
+# Migratsiya: eski bazaga yangi ustunlar
+_add_column("teachers", "schedule", "TEXT")
+_add_column("attendance", "edited", "INTEGER DEFAULT 0")   # 1 = admin tahriri, 2 = avtomatik chiqish
+_add_column("attendance", "live", "INTEGER DEFAULT 0")     # 1 = jonli joylashuv yoqilgan
 db.commit()
 
 
@@ -93,6 +115,15 @@ def get_att(uid, day):
     return db.execute("SELECT * FROM attendance WHERE user_id=? AND day=?", (uid, day)).fetchone()
 
 
+def open_zone_event(uid, day):
+    return db.execute("SELECT * FROM zone_events WHERE user_id=? AND day=? AND back_at IS NULL "
+                      "ORDER BY id DESC LIMIT 1", (uid, day)).fetchone()
+
+
+def zone_count(uid, day):
+    return db.execute("SELECT COUNT(*) c FROM zone_events WHERE user_id=? AND day=?", (uid, day)).fetchone()["c"]
+
+
 # ----------------------------- YORDAMCHI FUNKSIYALAR -----------------------------
 def now():
     return datetime.now(TZ)
@@ -101,6 +132,11 @@ def now():
 def hm_to_minutes(hm):
     h, m = hm.split(":")[:2]
     return int(h) * 60 + int(m)
+
+
+def now_minutes():
+    n = now()
+    return n.hour * 60 + n.minute
 
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -122,7 +158,7 @@ def parse_coords(text):
 
 
 def parse_hours(text):
-    m = re.search(r"(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})", text or "")
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})\s*", text or "")
     if not m:
         return None
     h1, m1, h2, m2 = map(int, m.groups())
@@ -131,9 +167,11 @@ def parse_hours(text):
     return f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}"
 
 
-def late_minutes(check_in):
+def late_minutes(check_in, start):
     """Kechikkan daqiqalar (ruxsat etilgan vaqtdan oshsa), aks holda 0."""
-    diff = hm_to_minutes(check_in) - hm_to_minutes(get_setting("work_start"))
+    if not check_in or not start:
+        return 0
+    diff = hm_to_minutes(check_in) - hm_to_minutes(start)
     return diff if diff > int(get_setting("late_grace")) else 0
 
 
@@ -160,24 +198,142 @@ def split_text(text, limit=4000):
     return parts
 
 
+# ----------------------------- XODIM JADVALI -----------------------------
+DAY_KEYS = ["du", "se", "ch", "pa", "ju", "sh", "ya"]
+DAY_SHORT = ["Du", "Se", "Ch", "Pa", "Ju", "Sh", "Ya"]
+OFF_WORDS = {"-", "—", "dam", "yo'q", "yoq", "yo‘q", "yoʻq"}
+
+
+def general_schedule():
+    s, e = get_setting("work_start"), get_setting("work_end")
+    return {str(d): f"{s}-{e}" for d in work_days()}
+
+
+def teacher_schedule(t):
+    """Xodimning shaxsiy jadvali (bo'lmasa None)."""
+    if t and t["schedule"]:
+        try:
+            return json.loads(t["schedule"])
+        except ValueError:
+            pass
+    return None
+
+
+def hours_for(uid, day: date):
+    """Xodimning shu kungi ish vaqti (start, end) yoki None (dam olish kuni)."""
+    sched = teacher_schedule(get_teacher(uid)) or general_schedule()
+    v = sched.get(str(day.isoweekday()))
+    return tuple(v.split("-")) if v else None
+
+
+def fmt_hours(h):
+    return f"{h[0]}–{h[1]}" if h else "dam olish"
+
+
+def parse_schedule(text):
+    """
+    Formatlar:
+      08:00-13:00            -> umumiy ish kunlarining hammasiga
+      Du 08:00-13:00         -> kun bo'yicha
+      Du-Pa 08:00-12:00      -> kunlar oralig'i
+      Ch -   yoki  Ch dam    -> dam olish
+    Yozilmagan kunlar dam olish kuni hisoblanadi.
+    Natija: (dict, None) yoki (None, xato_matni)
+    """
+    lines = [ln.strip().lower() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return None, "Bo'sh xabar."
+    if len(lines) == 1 and parse_hours(lines[0]):
+        a, b = parse_hours(lines[0])
+        return {str(d): f"{a}-{b}" for d in work_days()}, None
+    result = {}
+    for ln in lines:
+        m = re.match(r"^([a-zʻ'`‘]+)(?:\s*[-–]\s*([a-zʻ'`‘]+))?[\s:]+(.+)$", ln)
+        if not m:
+            return None, f"Tushunarsiz qator: <code>{ln}</code>"
+        k1, k2, rest = m.group(1)[:2], (m.group(2) or "")[:2], m.group(3).strip()
+        if k1 not in DAY_KEYS or (k2 and k2 not in DAY_KEYS):
+            return None, f"Kun nomi noto'g'ri: <code>{ln}</code> (Du, Se, Ch, Pa, Ju, Sh, Ya)"
+        i1 = DAY_KEYS.index(k1)
+        i2 = DAY_KEYS.index(k2) if k2 else i1
+        if i2 < i1:
+            return None, f"Kunlar oralig'i noto'g'ri: <code>{ln}</code>"
+        if rest in OFF_WORDS:
+            val = None
+        else:
+            h = parse_hours(rest)
+            if not h:
+                return None, f"Vaqt noto'g'ri: <code>{ln}</code> (masalan 08:00-13:00)"
+            val = f"{h[0]}-{h[1]}"
+        for i in range(i1, i2 + 1):
+            if val:
+                result[str(i + 1)] = val
+            else:
+                result.pop(str(i + 1), None)
+    if not result:
+        return None, "Kamida bitta ish kuni bo'lishi kerak."
+    return result, None
+
+
+def format_schedule(sched):
+    return "\n".join(f"{DAY_SHORT[i]}: " + (sched[str(i + 1)].replace("-", "–") if sched.get(str(i + 1)) else "dam")
+                     for i in range(7))
+
+
+def parse_att_edit(text):
+    """
+    '07.12.2026 08:05-16:10' | '07.12.2026 08:05' | '07.12.2026 -' | '08:05-16:10' (bugun)
+    Natija: (sana, kelish, ketish) ; kelish == 'delete' -> o'chirish ; xato bo'lsa None
+    """
+    s = (text or "").strip()
+    d = now().date()
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})\s*(.*)$", s)
+    if m:
+        try:
+            d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+        s = m.group(4).strip()
+    if d > now().date():
+        return None
+    if s.lower() in OFF_WORDS:
+        return d, "delete", None
+    h = parse_hours(s)
+    if h:
+        return d, h[0], h[1]
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+        return d, f"{int(m.group(1)):02d}:{m.group(2)}", None
+    return None
+
+
 # ----------------------------- KLAVIATURALAR -----------------------------
 BTN_LOC = "📍 Joylashuvni yuborish"
-BTN_MY = "📊 Mening davomatim"
+BTN_MY = "📊 Davomatim va jadvalim"
+BTN_LIVE = "📡 Jonli kuzatuvni yoqish"
 BTN_TODAY = "📋 Bugungi hisobot"
 BTN_EXCEL = "📅 Excel hisobot"
 BTN_SCHOOL = "🏫 Bino joylashuvi"
 BTN_SETTINGS = "⚙️ Sozlamalar"
-BTN_TEACHERS = "👥 O'qituvchilar"
+BTN_TEACHERS = "👥 Xodimlar"
 BTN_CANCEL = "❌ Bekor qilish"
+
+LIVE_HELP = ("📡 <b>Jonli joylashuvni yoqish</b> (ish vaqtida hududdan chiqib ketishni nazorat qilish uchun):\n\n"
+             "1. Shu chatda 📎 (qisqich) belgisini bosing\n"
+             "2. <b>Joylashuv</b> (Location) ni tanlang\n"
+             "3. <b>Jonli joylashuvni ulashish</b> (Share Live Location) ni bosing\n"
+             "4. Muddatni <b>8 soat</b> (yoki \"o'zim o'chirgunimcha\") qilib tanlang\n\n"
+             "Binodan 30 m dan uzoqlashsangiz, bot avtomatik ogohlantiradi va adminga xabar beradi.\n"
+             "<i>Telefonda Telegram'ga joylashuvdan doim foydalanish (fon rejimi) ruxsatini bering.</i>")
 
 teacher_kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text=BTN_LOC, request_location=True)],
-    [KeyboardButton(text=BTN_MY)],
+    [KeyboardButton(text=BTN_LIVE), KeyboardButton(text=BTN_MY)],
 ])
 admin_kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_EXCEL)],
-    [KeyboardButton(text=BTN_SCHOOL), KeyboardButton(text=BTN_SETTINGS)],
-    [KeyboardButton(text=BTN_TEACHERS)],
+    [KeyboardButton(text=BTN_TEACHERS), KeyboardButton(text=BTN_SETTINGS)],
+    [KeyboardButton(text=BTN_SCHOOL)],
 ])
 cancel_kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[[KeyboardButton(text=BTN_CANCEL)]])
 admin_loc_kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
@@ -206,6 +362,8 @@ class Adm(StatesGroup):
     radius = State()
     hours = State()
     period = State()
+    schedule = State()
+    edit_att = State()
 
 
 router = Router()
@@ -225,19 +383,26 @@ async def notify_admins(text, kb=None):
             log.warning("Adminga yuborilmadi %s: %s", aid, e)
 
 
+async def safe_send(uid, text, **kw):
+    try:
+        await bot.send_message(uid, text, **kw)
+    except Exception as e:
+        log.warning("Xabar yuborilmadi %s: %s", uid, e)
+
+
 # ----------------------------- START VA RO'YXATDAN O'TISH -----------------------------
 @router.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
     uid = m.from_user.id
     if is_admin(uid):
-        school = get_school()
-        warn = "" if school else "\n\n⚠️ Avval <b>🏫 Bino joylashuvi</b> ni kiriting."
+        warn = "" if get_school() else "\n\n⚠️ Avval <b>🏫 Bino joylashuvi</b> ni kiriting."
         return await m.answer(f"👋 Admin paneli.{warn}", reply_markup=admin_kb)
     t = get_teacher(uid)
     if t and t["status"] == "active":
         return await m.answer(f"👋 Assalomu alaykum, {t['full_name']}!\n"
-                              f"Maktabga kelganda va ketishda <b>{BTN_LOC}</b> tugmasini bosing.",
+                              f"Maktabga kelganda va ketishda <b>{BTN_LOC}</b> tugmasini bosing.\n"
+                              f"Kirishni tasdiqlagach, <b>{BTN_LIVE}</b> ni ham yoqing.",
                               reply_markup=teacher_kb)
     if t and t["status"] == "pending":
         return await m.answer("⏳ Arizangiz admin tasdig'ini kutmoqda.")
@@ -264,12 +429,15 @@ async def reg_phone(m: Message, state: FSMContext):
     data = await state.get_data()
     await state.clear()
     uid = m.from_user.id
-    db.execute("INSERT OR REPLACE INTO teachers(user_id,full_name,phone,status,created_at) VALUES(?,?,?,?,?)",
-               (uid, data["name"], m.contact.phone_number, "pending", now().isoformat()))
+    old = get_teacher(uid)
+    db.execute("INSERT OR REPLACE INTO teachers(user_id,full_name,phone,status,created_at,schedule) "
+               "VALUES(?,?,?,?,?,?)",
+               (uid, data["name"], m.contact.phone_number, "pending", now().isoformat(),
+                old["schedule"] if old else None))
     db.commit()
     await m.answer("✅ Ariza yuborildi. Admin tasdiqlagach xabar olasiz.",
                    reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="/start")]], resize_keyboard=True))
-    await notify_admins(f"🆕 Yangi o'qituvchi arizasi:\n<b>{data['name']}</b>\n📱 {m.contact.phone_number}",
+    await notify_admins(f"🆕 Yangi xodim arizasi:\n<b>{data['name']}</b>\n📱 {m.contact.phone_number}",
                         ikb([[("✅ Tasdiqlash", f"approve:{uid}"), ("❌ Rad etish", f"reject:{uid}")]]))
 
 
@@ -291,17 +459,15 @@ async def cb_teacher_status(c: CallbackQuery):
     db.execute("UPDATE teachers SET status=? WHERE user_id=?", (status, uid))
     db.commit()
     if action == "approve":
-        await c.message.edit_text(f"✅ Tasdiqlandi: <b>{t['full_name']}</b>")
-        try:
-            await bot.send_message(uid, "🎉 Siz tasdiqlandingiz! Maktabga kelganda va ketishda "
-                                        f"<b>{BTN_LOC}</b> tugmasini bosing.", reply_markup=teacher_kb)
-        except Exception:
-            pass
+        await c.message.edit_text(f"✅ Tasdiqlandi: <b>{t['full_name']}</b>",
+                                  reply_markup=ikb([[("🗓 Ish jadvalini kiritish", f"sched:{uid}")]]))
+        await safe_send(uid, "🎉 Siz tasdiqlandingiz! Maktabga kelganda va ketishda "
+                             f"<b>{BTN_LOC}</b> tugmasini bosing.", reply_markup=teacher_kb)
     elif action == "reject":
         await c.message.edit_text(f"❌ Rad etildi: <b>{t['full_name']}</b>")
     else:
         await c.answer(f"{t['full_name']} tizimdan chiqarildi", show_alert=True)
-        await show_teachers(c.message, edit=True)
+        return await show_teachers(c.message, edit=True)
     await c.answer()
 
 
@@ -319,34 +485,46 @@ async def on_location(m: Message):
     if not school:
         return await m.answer("⚠️ Maktab binosi joylashuvi hali admin tomonidan kiritilmagan.")
 
+    is_live = bool(m.location.live_period)
     d = distance_m(m.location.latitude, m.location.longitude, *school)
     radius = float(get_setting("radius"))
     n = now()
-    rec = get_att(uid, n.date().isoformat())
+    day = n.date().isoformat()
+    rec = get_att(uid, day)
+    h = hours_for(uid, n.date())
 
     if rec and rec["check_out"]:
         return await m.answer(f"ℹ️ Bugungi davomat yakunlangan.\n"
                               f"Kirish: {rec['check_in'][:5]}  •  Chiqish: {rec['check_out'][:5]}")
-    action = "out" if rec and rec["check_in"] else "in"
 
+    # Kirgandan keyin yoqilgan jonli joylashuv -> faqat kuzatuvni boshlaymiz
+    if is_live and rec and rec["check_in"]:
+        db.execute("UPDATE attendance SET live=1 WHERE id=?", (rec["id"],))
+        db.commit()
+        await m.answer("📡 <b>Jonli kuzatuv yoqildi.</b>\nIsh vaqtida binodan uzoqlashsangiz, ogohlantiraman.\n"
+                       "Ketishda <b>📍 Joylashuvni yuborish</b> orqali chiqishni tasdiqlang.")
+        return await track_live(uid, m.location.latitude, m.location.longitude)
+
+    action = "out" if rec and rec["check_in"] else "in"
     if d > radius:
         return await m.answer(f"🔴 <b>Siz bino ichida emassiz!</b>\n\n"
                               f"📏 Maktabgacha masofa: <b>{d:.0f} m</b> (ruxsat: {radius:.0f} m)\n"
                               f"Bino ichiga kirib, qaytadan joylashuv yuboring.\n\n"
                               f"<i>Maslahat: telefonda GPS yoqilganini tekshiring.</i>")
 
-    PENDING[uid] = {"action": action, "dist": d, "ts": time.time()}
-    head = f"🟢 <b>Siz bino ichidasiz</b>\n📏 Masofa: {d:.0f} m\n🕐 Vaqt: {n:%H:%M}\n\n"
+    PENDING[uid] = {"action": action, "dist": d, "ts": time.time(), "live": is_live}
+    head = (f"🟢 <b>Siz bino ichidasiz</b>\n📏 Masofa: {d:.0f} m\n🕐 Vaqt: {n:%H:%M}\n"
+            f"🗓 Bugungi ish vaqtingiz: {fmt_hours(h)}\n\n")
     if action == "in":
-        await m.answer(head + "Kirishni tasdiqlang 👇", reply_markup=ikb([[("✅ Kirishni tasdiqlash", "confirm:in")]]))
+        note = "" if h else "ℹ️ Jadvalingiz bo'yicha bugun dam olish kuni.\n"
+        await m.answer(head + note + "Kirishni tasdiqlang 👇",
+                       reply_markup=ikb([[("✅ Kirishni tasdiqlash", "confirm:in")]]))
+    elif h and now_minutes() < hm_to_minutes(h[1]):
+        await m.answer(head + f"⚠️ Ish vaqtingiz hali tugamagan (tugash: {h[1]}).\n"
+                              f"Chiqsangiz, <b>erta ketgan</b> deb belgilanadi.",
+                       reply_markup=ikb([[("⚠️ Erta chiqishni tasdiqlash", "confirm:out")]]))
     else:
-        end = get_setting("work_end")
-        if n.hour * 60 + n.minute < hm_to_minutes(end):
-            await m.answer(head + f"⚠️ Ish vaqti hali tugamagan (tugash: {end}).\n"
-                                  f"Chiqsangiz, <b>erta ketgan</b> deb belgilanadi.",
-                           reply_markup=ikb([[("⚠️ Erta chiqishni tasdiqlash", "confirm:out")]]))
-        else:
-            await m.answer(head + "Chiqishni tasdiqlang 👇", reply_markup=ikb([[("✅ Chiqishni tasdiqlash", "confirm:out")]]))
+        await m.answer(head + "Chiqishni tasdiqlang 👇", reply_markup=ikb([[("✅ Chiqishni tasdiqlash", "confirm:out")]]))
 
 
 @router.callback_query(F.data.startswith("confirm:"))
@@ -361,48 +539,120 @@ async def cb_confirm(c: CallbackQuery):
     n = now()
     day, hms = n.date().isoformat(), n.strftime("%H:%M:%S")
     rec = get_att(uid, day)
+    h = hours_for(uid, n.date())
 
     if action == "in":
         if rec and rec["check_in"]:
             await c.message.edit_text(f"ℹ️ Kirish allaqachon qayd etilgan: {rec['check_in'][:5]}")
             return await c.answer()
-        db.execute("INSERT INTO attendance(user_id,day,check_in,in_dist) VALUES(?,?,?,?)", (uid, day, hms, p["dist"]))
+        db.execute("INSERT INTO attendance(user_id,day,check_in,in_dist,live) VALUES(?,?,?,?,?)",
+                   (uid, day, hms, p["dist"], 1 if p.get("live") else 0))
         db.commit()
-        late = late_minutes(hms)
-        extra = f"\n⏰ Kechikish: <b>{late} daqiqa</b>" if late else "\n👍 O'z vaqtida"
+        late = late_minutes(hms, h[0] if h else None)
+        extra = f"\n⏰ Kechikish: <b>{late} daqiqa</b>" if late else ("\n👍 O'z vaqtida" if h else "")
         await c.message.edit_text(f"✅ <b>Kirish tasdiqlandi</b>\n🕐 {n:%H:%M}  •  📏 {p['dist']:.0f} m{extra}")
+        if not p.get("live"):
+            await c.message.answer(LIVE_HELP)
         if NOTIFY_ADMINS:
             await notify_admins(f"🟢 {t['full_name']} keldi — {n:%H:%M}" + (f" (⏰ {late} daq kechikdi)" if late else ""))
     else:
         if not rec or not rec["check_in"] or rec["check_out"]:
             await c.message.edit_text("ℹ️ Chiqishni qayd etib bo'lmadi. Joylashuvni qayta yuboring.")
             return await c.answer()
-        early = 1 if n.hour * 60 + n.minute < hm_to_minutes(get_setting("work_end")) else 0
+        early = 1 if h and now_minutes() < hm_to_minutes(h[1]) else 0
         db.execute("UPDATE attendance SET check_out=?, out_dist=?, early_exit=? WHERE id=?",
                    (hms, p["dist"], early, rec["id"]))
+        db.execute("UPDATE zone_events SET back_at=? WHERE user_id=? AND day=? AND back_at IS NULL", (hms, uid, day))
         db.commit()
         await c.message.edit_text(f"✅ <b>Chiqish tasdiqlandi</b>\n🕐 {n:%H:%M}  •  "
                                   f"Ishlagan vaqt: {worked(rec['check_in'], hms)}"
-                                  + ("\n⚠️ Erta ketish sifatida belgilandi" if early else "\nXayr, yaxshi dam oling! 👋"))
+                                  + ("\n⚠️ Erta ketish sifatida belgilandi" if early else "\nXayr, yaxshi dam oling! 👋")
+                                  + ("\n\n📡 Jonli joylashuvni endi o'chirishingiz mumkin." if rec["live"] else ""))
         if NOTIFY_ADMINS:
             await notify_admins(f"🚪 {t['full_name']} ketdi — {n:%H:%M}" + (" (⚠️ erta)" if early else ""))
     await c.answer("Tasdiqlandi ✅")
 
 
+# ----------------------------- JONLI JOYLASHUV: HUDUDDAN CHIQISHNI NAZORAT -----------------------------
+async def track_live(uid, lat, lon):
+    """Jonli joylashuvning har bir yangilanishida chaqiriladi."""
+    t = get_teacher(uid)
+    school = get_school()
+    if not t or t["status"] != "active" or not school:
+        return
+    n = now()
+    day = n.date().isoformat()
+    rec = get_att(uid, day)
+    if not rec or not rec["check_in"] or rec["check_out"]:
+        return  # faqat ishda bo'lgan vaqtda kuzatamiz
+    if not rec["live"]:
+        db.execute("UPDATE attendance SET live=1 WHERE id=?", (rec["id"],))
+    d = distance_m(lat, lon, *school)
+    radius = float(get_setting("radius"))
+    ev = open_zone_event(uid, day)
+    hms = n.strftime("%H:%M:%S")
+    h = hours_for(uid, n.date())
+
+    if ev is None and d > radius + EXIT_BUFFER:
+        # Ish vaqti tugagan bo'lsa -> chiqishni avtomatik qayd etamiz
+        if not h or now_minutes() >= hm_to_minutes(h[1]):
+            db.execute("UPDATE attendance SET check_out=?, out_dist=?, early_exit=0, edited=2 WHERE id=?",
+                       (hms, d, rec["id"]))
+            db.commit()
+            await safe_send(uid, f"🚪 Siz hududdan chiqdingiz. Ish vaqti tugagani uchun chiqish "
+                                 f"<b>avtomatik qayd etildi</b> ({n:%H:%M}).\n📡 Jonli joylashuvni o'chirishingiz mumkin.")
+            return
+        db.execute("INSERT INTO zone_events(user_id,day,left_at,max_dist) VALUES(?,?,?,?)", (uid, day, hms, d))
+        db.commit()
+        await safe_send(uid, f"🔴 <b>Siz hududdan chiqib ketdingiz!</b>\n\n"
+                             f"📏 Binodan masofa: {d:.0f} m\n🕐 Vaqt: {n:%H:%M}\n"
+                             f"Ish vaqtingiz {h[1]} da tugaydi. Iltimos, binoga qayting.")
+        await notify_admins(f"🔴 <b>{t['full_name']}</b> ish vaqtida hududdan chiqib ketdi\n"
+                            f"🕐 {n:%H:%M}  •  📏 {d:.0f} m")
+    elif ev is not None:
+        if d <= radius:
+            db.execute("UPDATE zone_events SET back_at=? WHERE id=?", (hms, ev["id"]))
+            db.commit()
+            mins = hm_to_minutes(hms) - hm_to_minutes(ev["left_at"])
+            await safe_send(uid, f"🟢 Hududga qaytdingiz ({n:%H:%M}). Tashqarida: {mins} daqiqa.")
+            await notify_admins(f"🟢 {t['full_name']} hududga qaytdi — {n:%H:%M} (tashqarida {mins} daq)")
+        elif d > (ev["max_dist"] or 0):
+            db.execute("UPDATE zone_events SET max_dist=? WHERE id=?", (d, ev["id"]))
+            db.commit()
+    else:
+        db.commit()
+
+
+@router.edited_message(F.location)
+async def on_live_update(m: Message):
+    if m.location.live_period:
+        await track_live(m.from_user.id, m.location.latitude, m.location.longitude)
+
+
+@router.message(StateFilter(None), F.text == BTN_LIVE)
+async def live_help(m: Message):
+    await m.answer(LIVE_HELP)
+
+
 @router.message(StateFilter(None), F.text == BTN_MY)
 async def my_attendance(m: Message):
-    t = get_teacher(m.from_user.id)
+    uid = m.from_user.id
+    t = get_teacher(uid)
     if not t or t["status"] != "active":
         return
-    rows = db.execute("SELECT * FROM attendance WHERE user_id=? ORDER BY day DESC LIMIT 10", (m.from_user.id,)).fetchall()
-    if not rows:
-        return await m.answer("Hali davomat yozuvlari yo'q.")
-    lines = ["📊 <b>Oxirgi 10 kun:</b>\n"]
+    sched = teacher_schedule(t) or general_schedule()
+    rows = db.execute("SELECT * FROM attendance WHERE user_id=? ORDER BY day DESC LIMIT 10", (uid,)).fetchall()
+    lines = [f"🗓 <b>Ish jadvalingiz:</b>\n{format_schedule(sched)}\n", "📊 <b>Oxirgi 10 kun:</b>"]
     for r in rows:
-        d = datetime.fromisoformat(r["day"]).strftime("%d.%m")
-        late = late_minutes(r["check_in"])
-        lines.append(f"{d}: {r['check_in'][:5]} → {r['check_out'][:5] if r['check_out'] else '—'}"
-                     + (f" ⏰{late}d" if late else "") + (" ⚠️erta" if r["early_exit"] else ""))
+        dd = date.fromisoformat(r["day"])
+        h = hours_for(uid, dd)
+        late = late_minutes(r["check_in"], h[0] if h else None)
+        lines.append(f"{dd:%d.%m}: {r['check_in'][:5] if r['check_in'] else '—'} → "
+                     f"{r['check_out'][:5] if r['check_out'] else '—'}"
+                     + (f" ⏰{late}d" if late else "") + (" ⚠️erta" if r["early_exit"] else "")
+                     + (f" 🚶{zone_count(uid, r['day'])}x" if zone_count(uid, r["day"]) else ""))
+    if not rows:
+        lines.append("Hali yozuvlar yo'q.")
     await m.answer("\n".join(lines))
 
 
@@ -434,7 +684,7 @@ async def cb_loc(c: CallbackQuery, state: FSMContext):
     if c.data == "loc:auto":
         await state.set_state(Adm.school_loc)
         await c.message.answer("Maktab binosi <b>markazida</b> turib, pastdagi tugmani bosing.\n"
-                               "<i>Aniqlik uchun GPS yoqilgan bo'lsin va ochiq joyda 10–20 soniya kuting.</i>",
+                               "<i>Aniqlik uchun GPS yoqilgan bo'lsin va 10–20 soniya kuting.</i>",
                                reply_markup=admin_loc_kb)
     else:
         await state.set_state(Adm.school_manual)
@@ -478,10 +728,12 @@ async def settings_menu(m: Message):
         return
     await m.answer(f"⚙️ <b>Sozlamalar</b>\n\n"
                    f"📏 Radius: <b>{get_setting('radius')} m</b>\n"
-                   f"⏰ Ish vaqti: <b>{get_setting('work_start')} – {get_setting('work_end')}</b>\n"
-                   f"⏳ Kechikish chegarasi: {get_setting('late_grace')} daqiqa",
+                   f"⏰ Umumiy ish vaqti: <b>{get_setting('work_start')} – {get_setting('work_end')}</b>\n"
+                   f"<i>(shaxsiy jadvali kiritilmagan xodimlar uchun)</i>\n"
+                   f"⏳ Kechikish chegarasi: {get_setting('late_grace')} daqiqa\n\n"
+                   f"Xodimning shaxsiy jadvali: <b>{BTN_TEACHERS}</b> → xodimni tanlang.",
                    reply_markup=ikb([[("📏 Radiusni o'zgartirish", "set:radius")],
-                                     [("⏰ Ish vaqtini o'zgartirish", "set:hours")]]))
+                                     [("⏰ Umumiy ish vaqtini o'zgartirish", "set:hours")]]))
 
 
 @router.callback_query(F.data.startswith("set:"))
@@ -493,7 +745,7 @@ async def cb_set(c: CallbackQuery, state: FSMContext):
         await c.message.answer("Yangi radiusni metrda yozing (10–500), masalan: <code>30</code>", reply_markup=cancel_kb)
     else:
         await state.set_state(Adm.hours)
-        await c.message.answer("Ish vaqtini yozing, masalan: <code>08:00-16:00</code>", reply_markup=cancel_kb)
+        await c.message.answer("Umumiy ish vaqtini yozing, masalan: <code>08:00-16:00</code>", reply_markup=cancel_kb)
     await c.answer()
 
 
@@ -514,33 +766,181 @@ async def set_hours(m: Message, state: FSMContext):
     set_setting("work_start", h[0])
     set_setting("work_end", h[1])
     await state.clear()
-    await m.answer(f"✅ Ish vaqti: {h[0]} – {h[1]}", reply_markup=admin_kb)
+    await m.answer(f"✅ Umumiy ish vaqti: {h[0]} – {h[1]}", reply_markup=admin_kb)
 
 
-# ----------------------------- ADMIN: O'QITUVCHILAR -----------------------------
+# ----------------------------- ADMIN: XODIMLAR -----------------------------
 async def show_teachers(m: Message, edit=False):
     ts = active_teachers()
     pend = db.execute("SELECT * FROM teachers WHERE status='pending'").fetchall()
-    text = f"👥 <b>Faol o'qituvchilar: {len(ts)}</b>\n" + "\n".join(
-        f"{i}. {t['full_name']} — {t['phone']}" for i, t in enumerate(ts, 1))
+    text = f"👥 <b>Faol xodimlar: {len(ts)}</b>\n"
+    text += "Jadval, keldi-ketdini tahrirlash yoki o'chirish uchun xodimni tanlang 👇" if ts else "Hali xodimlar yo'q."
     if pend:
         text += f"\n\n⏳ Kutilayotgan arizalar: {len(pend)}"
-    text += "\n\n<i>Tizimdan chiqarish uchun pastdagi tugmani bosing:</i>" if ts else ""
-    kb = ikb([[(f"🗑 {t['full_name']}", f"block:{t['user_id']}")] for t in ts[:90]]) if ts else None
+    kb = ikb([[(("🗓 " if t["schedule"] else "👤 ") + t["full_name"], f"t:{t['user_id']}")] for t in ts[:95]]) if ts else None
     if edit:
         await m.edit_text(text, reply_markup=kb)
     else:
         await m.answer(text, reply_markup=kb)
-    for t in pend:
-        await m.answer(f"⏳ <b>{t['full_name']}</b> — {t['phone']}",
-                       reply_markup=ikb([[("✅ Tasdiqlash", f"approve:{t['user_id']}"),
-                                          ("❌ Rad etish", f"reject:{t['user_id']}")]]))
+        for t in pend:
+            await m.answer(f"⏳ <b>{t['full_name']}</b> — {t['phone']}",
+                           reply_markup=ikb([[("✅ Tasdiqlash", f"approve:{t['user_id']}"),
+                                              ("❌ Rad etish", f"reject:{t['user_id']}")]]))
+
+
+def teacher_card(uid):
+    t = get_teacher(uid)
+    sched = teacher_schedule(t)
+    today = now().date()
+    r = get_att(uid, today.isoformat())
+    today_txt = (f"{r['check_in'][:5] if r['check_in'] else '—'} → {r['check_out'][:5] if r['check_out'] else '—'}"
+                 if r else "qayd etilmagan")
+    text = (f"👤 <b>{t['full_name']}</b>\n📱 {t['phone']}\n\n"
+            f"🗓 <b>Ish jadvali</b> ({'shaxsiy' if sched else 'umumiy'}):\n"
+            f"{format_schedule(sched or general_schedule())}\n\n"
+            f"📍 Bugun: {today_txt}")
+    rows = [[("🗓 Jadvalni o'zgartirish", f"sched:{uid}")]]
+    if sched:
+        rows.append([("♻️ Umumiy jadvalga qaytarish", f"schedreset:{uid}")])
+    rows += [[("✏️ Keldi-ketdini tahrirlash", f"edatt:{uid}")],
+             [("🗑 Tizimdan chiqarish", f"block:{uid}")],
+             [("⬅️ Ro'yxatga qaytish", "tlist")]]
+    return text, ikb(rows)
 
 
 @router.message(StateFilter(None), F.text == BTN_TEACHERS)
 async def teachers_menu(m: Message):
     if is_admin(m.from_user.id):
         await show_teachers(m)
+
+
+@router.callback_query(F.data == "tlist")
+async def cb_tlist(c: CallbackQuery):
+    if is_admin(c.from_user.id):
+        await show_teachers(c.message, edit=True)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("t:"))
+async def cb_teacher(c: CallbackQuery):
+    if not is_admin(c.from_user.id):
+        return await c.answer()
+    uid = int(c.data.split(":")[1])
+    if not get_teacher(uid):
+        return await c.answer("Topilmadi", show_alert=True)
+    text, kb = teacher_card(uid)
+    await c.message.edit_text(text, reply_markup=kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("schedreset:"))
+async def cb_sched_reset(c: CallbackQuery):
+    if not is_admin(c.from_user.id):
+        return await c.answer()
+    uid = int(c.data.split(":")[1])
+    db.execute("UPDATE teachers SET schedule=NULL WHERE user_id=?", (uid,))
+    db.commit()
+    text, kb = teacher_card(uid)
+    await c.message.edit_text(text, reply_markup=kb)
+    await c.answer("Umumiy jadvalga qaytarildi")
+
+
+@router.callback_query(F.data.startswith("sched:"))
+async def cb_sched(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id):
+        return await c.answer()
+    uid = int(c.data.split(":")[1])
+    t = get_teacher(uid)
+    await state.set_state(Adm.schedule)
+    await state.update_data(uid=uid)
+    await c.message.answer(
+        f"🗓 <b>{t['full_name']}</b> uchun ish jadvalini yuboring (dars yuklamasiga qarab).\n\n"
+        f"Har kun alohida qatorda:\n"
+        f"<code>Du 08:00-13:00\nSe 08:00-12:30\nCh -\nPa 13:00-17:00\nJu-Sh 08:00-11:00</code>\n\n"
+        f"• <code>-</code> yoki <code>dam</code> — dam olish kuni\n"
+        f"• Yozilmagan kun ham dam olish kuni hisoblanadi\n"
+        f"• Hamma kun bir xil bo'lsa, faqat vaqtni yozing: <code>08:00-13:00</code>\n"
+        f"• Kunlar: Du, Se, Ch, Pa, Ju, Sh, Ya", reply_markup=cancel_kb)
+    await c.answer()
+
+
+@router.message(Adm.schedule, F.text)
+async def set_schedule(m: Message, state: FSMContext):
+    sched, err = parse_schedule(m.text)
+    if err:
+        return await m.answer(f"❗ {err}\nQaytadan yuboring yoki {BTN_CANCEL}.")
+    uid = (await state.get_data())["uid"]
+    db.execute("UPDATE teachers SET schedule=? WHERE user_id=?", (json.dumps(sched), uid))
+    db.commit()
+    await state.clear()
+    t = get_teacher(uid)
+    await m.answer(f"✅ <b>{t['full_name']}</b> jadvali saqlandi:\n{format_schedule(sched)}", reply_markup=admin_kb)
+    await safe_send(uid, f"🗓 Admin ish jadvalingizni yangiladi:\n{format_schedule(sched)}")
+
+
+# ----------------------------- ADMIN: KELDI-KETDINI TAHRIRLASH -----------------------------
+@router.callback_query(F.data == "edpick")
+async def cb_edpick(c: CallbackQuery):
+    if not is_admin(c.from_user.id):
+        return await c.answer()
+    ts = active_teachers()
+    if not ts:
+        return await c.answer("Xodimlar yo'q", show_alert=True)
+    await c.message.answer("✏️ Qaysi xodimning keldi-ketdisini tahrirlaysiz?",
+                           reply_markup=ikb([[(t["full_name"], f"edatt:{t['user_id']}")] for t in ts[:95]]))
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("edatt:"))
+async def cb_edatt(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id):
+        return await c.answer()
+    uid = int(c.data.split(":")[1])
+    t = get_teacher(uid)
+    rows = db.execute("SELECT * FROM attendance WHERE user_id=? ORDER BY day DESC LIMIT 5", (uid,)).fetchall()
+    recent = "\n".join(f"{date.fromisoformat(r['day']):%d.%m.%Y}: "
+                       f"{r['check_in'][:5] if r['check_in'] else '—'} → {r['check_out'][:5] if r['check_out'] else '—'}"
+                       for r in rows) or "yozuvlar yo'q"
+    await state.set_state(Adm.edit_att)
+    await state.update_data(uid=uid)
+    await c.message.answer(
+        f"✏️ <b>{t['full_name']}</b> — keldi-ketdini tahrirlash\n\n"
+        f"Oxirgi yozuvlar:\n{recent}\n\n"
+        f"Yangi qiymatni yuboring:\n"
+        f"<code>{now():%d.%m.%Y} 08:05-16:10</code> — kelish va ketish\n"
+        f"<code>{now():%d.%m.%Y} 08:05</code> — faqat kelish\n"
+        f"<code>{now():%d.%m.%Y} -</code> — shu kungi yozuvni o'chirish\n"
+        f"Sana yozilmasa — bugungi kun.", reply_markup=cancel_kb)
+    await c.answer()
+
+
+@router.message(Adm.edit_att, F.text)
+async def set_att(m: Message, state: FSMContext):
+    parsed = parse_att_edit(m.text)
+    if not parsed:
+        return await m.answer("❗ Format noto'g'ri (kelajak sana ham mumkin emas).\n"
+                              f"Masalan: <code>{now():%d.%m.%Y} 08:05-16:10</code>")
+    uid = (await state.get_data())["uid"]
+    d, cin, cout = parsed
+    day = d.isoformat()
+    t = get_teacher(uid)
+    await state.clear()
+    if cin == "delete":
+        db.execute("DELETE FROM attendance WHERE user_id=? AND day=?", (uid, day))
+        db.execute("DELETE FROM zone_events WHERE user_id=? AND day=?", (uid, day))
+        db.commit()
+        await m.answer(f"🗑 {t['full_name']} — {d:%d.%m.%Y} yozuvi o'chirildi.", reply_markup=admin_kb)
+        return await safe_send(uid, f"ℹ️ Admin {d:%d.%m.%Y} kungi davomat yozuvingizni o'chirdi.")
+    h = hours_for(uid, d)
+    early = 1 if cout and h and hm_to_minutes(cout) < hm_to_minutes(h[1]) else 0
+    db.execute("INSERT INTO attendance(user_id,day,check_in,check_out,early_exit,edited) VALUES(?,?,?,?,?,1) "
+               "ON CONFLICT(user_id,day) DO UPDATE SET check_in=excluded.check_in, check_out=excluded.check_out, "
+               "early_exit=excluded.early_exit, edited=1",
+               (uid, day, f"{cin}:00", f"{cout}:00" if cout else None, early))
+    db.commit()
+    txt = f"{d:%d.%m.%Y}: {cin} → {cout or '—'}"
+    await m.answer(f"✅ {t['full_name']} — tahrirlandi\n{txt}", reply_markup=admin_kb)
+    await safe_send(uid, f"✏️ Admin davomatingizni tahrirladi:\n{txt}")
 
 
 # ----------------------------- ADMIN: HISOBOTLAR -----------------------------
@@ -550,25 +950,40 @@ async def today_report(m: Message):
         return
     n = now()
     day = n.date().isoformat()
-    came, late_c, absent, lines = 0, 0, 0, []
+    came = late_c = absent = off = left = 0
+    lines = []
     for t in active_teachers():
-        r = get_att(t["user_id"], day)
+        uid = t["user_id"]
+        h = hours_for(uid, n.date())
+        r = get_att(uid, day)
         if not r:
-            absent += 1
-            lines.append(f"❌ {t['full_name']} — kelmadi")
+            if h:
+                absent += 1
+                lines.append(f"❌ {t['full_name']} ({fmt_hours(h)}) — kelmadi")
+            else:
+                off += 1
+                lines.append(f"💤 {t['full_name']} — dam olish kuni")
             continue
         came += 1
-        late = late_minutes(r["check_in"])
+        late = late_minutes(r["check_in"], h[0] if h else None)
         late_c += 1 if late else 0
-        icon = "⏰" if late else "🟢"
-        out = r["check_out"][:5] if r["check_out"] else "bino ichida"
+        zc = zone_count(uid, day)
+        left += 1 if zc else 0
+        outside = open_zone_event(uid, day) is not None
+        icon = "🔴" if outside else ("⏰" if late else "🟢")
+        out = r["check_out"][:5] if r["check_out"] else ("hududdan tashqarida" if outside else "ishda")
         lines.append(f"{icon} {t['full_name']}: {r['check_in'][:5]} → {out}"
-                     + (f" (kech. {late} daq)" if late else "") + (" ⚠️erta" if r["early_exit"] else ""))
+                     + (f" (kech. {late} daq)" if late else "") + (" ⚠️erta" if r["early_exit"] else "")
+                     + (f" 🚶{zc}x" if zc else "") + (" 📡" if r["live"] else "")
+                     + (" ✏️" if r["edited"] == 1 else "") + (" 🤖" if r["edited"] == 2 else ""))
     head = (f"📋 <b>Bugungi davomat — {n:%d.%m.%Y}</b>\n"
-            f"Ish vaqti: {get_setting('work_start')}–{get_setting('work_end')}\n"
-            f"✅ Kelgan: {came}  •  ⏰ Kechikkan: {late_c}  •  ❌ Kelmagan: {absent}\n\n")
-    for part in split_text(head + "\n".join(lines or ["O'qituvchilar yo'q."])):
-        await m.answer(part)
+            f"✅ Kelgan: {came}  •  ⏰ Kechikkan: {late_c}  •  ❌ Kelmagan: {absent}\n"
+            f"🚶 Hududdan chiqqan: {left}  •  💤 Dam olishda: {off}\n\n")
+    legend = "\n\n<i>🚶 hududdan chiqish • 📡 jonli kuzatuv • ✏️ admin tahriri • 🤖 avtomatik chiqish</i>"
+    parts = split_text(head + "\n".join(lines or ["Xodimlar yo'q."]) + legend)
+    for i, part in enumerate(parts):
+        kb = ikb([[("✏️ Keldi-ketdini tahrirlash", "edpick")]]) if i == len(parts) - 1 else None
+        await m.answer(part, reply_markup=kb)
 
 
 @router.message(StateFilter(None), F.text == BTN_EXCEL)
@@ -608,8 +1023,9 @@ async def cb_report(c: CallbackQuery, state: FSMContext):
 async def custom_period(m: Message, state: FSMContext):
     found = re.findall(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", m.text)
     try:
+        assert len(found) >= 2
         d1, d2 = [date(int(y), int(mo), int(d)) for d, mo, y in found[:2]]
-        assert len(found) >= 2 and d1 <= d2
+        assert d1 <= d2
     except Exception:
         return await m.answer("Format: <code>01.12.2026-07.12.2026</code>")
     await state.clear()
@@ -622,7 +1038,15 @@ def build_excel(d1: date, d2: date) -> bytes:
     teachers = db.execute("SELECT * FROM teachers WHERE status IN ('active','blocked') ORDER BY full_name").fetchall()
     recs = {(r["user_id"], r["day"]): r for r in db.execute(
         "SELECT * FROM attendance WHERE day BETWEEN ? AND ?", (d1.isoformat(), d2.isoformat()))}
-    wdays = work_days()
+    zones = db.execute("SELECT z.*, t.full_name FROM zone_events z JOIN teachers t ON t.user_id=z.user_id "
+                       "WHERE z.day BETWEEN ? AND ? ORDER BY z.day, t.full_name, z.left_at",
+                       (d1.isoformat(), d2.isoformat())).fetchall()
+    zstat = {}
+    for z in zones:
+        mins = (hm_to_minutes(z["back_at"]) - hm_to_minutes(z["left_at"])) if z["back_at"] else 0
+        s = zstat.setdefault((z["user_id"], z["day"]), [0, 0])
+        s[0] += 1
+        s[1] += max(0, mins)
     days = [d1 + timedelta(i) for i in range((d2 - d1).days + 1)]
 
     wb = Workbook()
@@ -630,39 +1054,53 @@ def build_excel(d1: date, d2: date) -> bytes:
     ws.title = "Batafsil"
     head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="2F5597")
     red, yellow, green = (PatternFill("solid", fgColor=c) for c in ("F8CBAD", "FFE699", "C6EFCE"))
-    ws.append(["Sana", "F.I.Sh", "Kelgan", "Ketgan", "Ishlagan (soat:daq)", "Kechikish (daq)", "Holat"])
+    ws.append(["Sana", "F.I.Sh", "Jadval", "Kelgan", "Ketgan", "Ishlagan (soat:daq)", "Kechikish (daq)",
+               "Hududdan chiqish (marta)", "Tashqarida (daq)", "Jonli kuzatuv", "Holat"])
     summary = {}
     for day in days:
         for t in teachers:
-            r = recs.get((t["user_id"], day.isoformat()))
+            uid = t["user_id"]
+            r = recs.get((uid, day.isoformat()))
             if t["status"] != "active" and not r:
                 continue
-            s = summary.setdefault(t["full_name"], [0, 0, 0, 0, 0])  # kelgan, kelmagan, kech, erta, daqiqa
-            if r:
-                late = late_minutes(r["check_in"])
+            h = hours_for(uid, day)
+            zs = zstat.get((uid, day.isoformat()), [0, 0])
+            s = summary.setdefault(t["full_name"], [0, 0, 0, 0, 0, 0])  # keldi, kelmadi, kech, erta, daq, chiqish
+            if r and r["check_in"]:
+                late = late_minutes(r["check_in"], h[0] if h else None)
                 status = ("Kechikdi" if late else "Keldi") + ("; erta ketdi" if r["early_exit"] else "") \
-                    + ("" if r["check_out"] else "; chiqish qayd etilmagan")
-                ws.append([day.strftime("%d.%m.%Y"), t["full_name"], r["check_in"][:5],
+                    + ("" if r["check_out"] else "; chiqish qayd etilmagan") \
+                    + ("; admin tahriri" if r["edited"] == 1 else "") + ("; avtomatik chiqish" if r["edited"] == 2 else "")
+                ws.append([day.strftime("%d.%m.%Y"), t["full_name"], fmt_hours(h), r["check_in"][:5],
                            r["check_out"][:5] if r["check_out"] else "", worked(r["check_in"], r["check_out"]),
-                           late or "", status])
+                           late or "", zs[0] or "", zs[1] or "", "Ha" if r["live"] else "Yo'q", status])
                 s[0] += 1
                 s[2] += 1 if late else 0
                 s[3] += r["early_exit"]
+                s[5] += zs[0]
                 if r["check_out"]:
                     s[4] += max(0, hm_to_minutes(r["check_out"]) - hm_to_minutes(r["check_in"]))
-                ws.cell(ws.max_row, 7).fill = yellow if (late or r["early_exit"]) else green
-            elif day.isoweekday() in wdays and day <= today:
-                ws.append([day.strftime("%d.%m.%Y"), t["full_name"], "", "", "", "", "Kelmadi"])
-                ws.cell(ws.max_row, 7).fill = red
+                ws.cell(ws.max_row, 11).fill = yellow if (late or r["early_exit"] or zs[0]) else green
+            elif h and day <= today:
+                ws.append([day.strftime("%d.%m.%Y"), t["full_name"], fmt_hours(h), "", "", "", "", "", "", "", "Kelmadi"])
+                ws.cell(ws.max_row, 11).fill = red
                 s[1] += 1
 
     ws2 = wb.create_sheet("Umumiy")
     ws2.append([f"Davr: {d1:%d.%m.%Y} – {d2:%d.%m.%Y}"])
-    ws2.append(["F.I.Sh", "Kelgan kunlar", "Kelmagan kunlar", "Kechikishlar", "Erta ketishlar", "Jami ishlagan (soat)"])
+    ws2.append(["F.I.Sh", "Kelgan kunlar", "Kelmagan kunlar", "Kechikishlar", "Erta ketishlar",
+                "Hududdan chiqishlar", "Jami ishlagan (soat)"])
     for name, s in sorted(summary.items()):
-        ws2.append([name, s[0], s[1], s[2], s[3], round(s[4] / 60, 1)])
+        ws2.append([name, s[0], s[1], s[2], s[3], s[5], round(s[4] / 60, 1)])
 
-    for sheet, hrow in ((ws, 1), (ws2, 2)):
+    ws3 = wb.create_sheet("Hududdan chiqishlar")
+    ws3.append(["Sana", "F.I.Sh", "Chiqdi", "Qaytdi", "Tashqarida (daq)", "Eng uzoq masofa (m)"])
+    for z in zones:
+        mins = (hm_to_minutes(z["back_at"]) - hm_to_minutes(z["left_at"])) if z["back_at"] else ""
+        ws3.append([date.fromisoformat(z["day"]).strftime("%d.%m.%Y"), z["full_name"], z["left_at"][:5],
+                    z["back_at"][:5] if z["back_at"] else "qaytmagan", mins, round(z["max_dist"] or 0)])
+
+    for sheet, hrow in ((ws, 1), (ws2, 2), (ws3, 1)):
         for cell in sheet[hrow]:
             cell.font, cell.fill = head_font, head_fill
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -686,24 +1124,25 @@ async def send_excel(m: Message, d1: date, d2: date):
 
 # ----------------------------- ESLATMA: CHIQISHNI UNUTGANLAR -----------------------------
 async def reminder_loop():
-    """Ish vaqti tugagandan 15 daqiqa o'tib, chiqishni qayd etmaganlarga eslatma yuboradi."""
-    sent_day = None
+    """Har bir xodimning o'z ish vaqti tugagach 15 daqiqa o'tib, chiqishni qayd etmaganlarga eslatma."""
+    reminded = set()
     while True:
         try:
             n = now()
             day = n.date().isoformat()
-            target = hm_to_minutes(get_setting("work_end")) + 15
-            if sent_day != day and n.hour * 60 + n.minute >= target:
-                sent_day = day
-                rows = db.execute("SELECT a.user_id FROM attendance a JOIN teachers t ON t.user_id=a.user_id "
-                                  "WHERE a.day=? AND a.check_out IS NULL AND t.status='active'", (day,)).fetchall()
-                for r in rows:
-                    try:
-                        await bot.send_message(r["user_id"], "🔔 Ish vaqti tugadi. Binodan chiqishda "
-                                                             f"<b>{BTN_LOC}</b> tugmasini bosib, chiqishni tasdiqlang.",
-                                               reply_markup=teacher_kb)
-                    except Exception:
-                        pass
+            reminded = {x for x in reminded if x[1] == day}
+            rows = db.execute("SELECT a.user_id FROM attendance a JOIN teachers t ON t.user_id=a.user_id "
+                              "WHERE a.day=? AND a.check_out IS NULL AND t.status='active'", (day,)).fetchall()
+            for r in rows:
+                uid = r["user_id"]
+                h = hours_for(uid, n.date())
+                if not h or (uid, day) in reminded:
+                    continue
+                if now_minutes() >= hm_to_minutes(h[1]) + 15:
+                    reminded.add((uid, day))
+                    await safe_send(uid, f"🔔 Ish vaqtingiz ({h[1]}) tugadi. Binodan chiqishda "
+                                         f"<b>{BTN_LOC}</b> tugmasini bosib, chiqishni tasdiqlang.",
+                                    reply_markup=teacher_kb)
         except Exception as e:
             log.warning("Eslatma xatosi: %s", e)
         await asyncio.sleep(60)
@@ -722,13 +1161,13 @@ async def fallback(m: Message):
 async def main():
     global bot
     if not BOT_TOKEN or not ADMIN_IDS:
-        raise SystemExit("❗ .env faylida BOT_TOKEN va ADMIN_IDS ni to'ldiring.")
+        raise SystemExit("❗ BOT_TOKEN va ADMIN_IDS ni to'ldiring (.env yoki Railway Variables).")
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
     dp.include_router(router)
     asyncio.create_task(reminder_loop())
     log.info("Bot ishga tushdi")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":
