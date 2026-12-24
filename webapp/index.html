@@ -72,6 +72,7 @@
 
   <div id="instr"></div>
   <div id="sub2"></div>
+  <div id="dbg" style="font-size:11px;color:var(--hint);min-height:14px;text-align:center"></div>
   <div class="steps hide" id="steps"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
   <div class="bar hide" id="bar"><i id="barfill"></i></div>
 
@@ -91,7 +92,9 @@ if (tg) { tg.ready(); tg.expand(); try { tg.disableVerticalSwipes && tg.disableV
 
 const MODEL_URL = "/static/models";
 const DETECT_OPTS = () => new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
-const STEP_TIMEOUT = 14000;     // har bir vazifa uchun vaqt (ms)
+const STEP_TIMEOUT = 20000;     // har bir vazifa uchun vaqt (ms)
+const SHOW_DEBUG = true;        // sozlash davrida ko'rsatkichlar ekranda ko'rinadi
+let base = { ear: 0.3, yaw: 0.5 };   // foydalanuvchining o'z "normal" holati
 
 let ctx = { nonce: null, mode: null };
 let modelsReady = false;
@@ -231,48 +234,57 @@ function makeChallenges() {
   return list;
 }
 
-async function runChallenge(ch, faceRef) {
+async function runChallenge(ch) {
   const t0 = performance.now();
-  let eyesOpenFrames = 0, closedSeen = false, turnFrames = 0, turned = false;
-  $("arL").classList.remove("show"); $("arR").classList.remove("show");
+  let closed = false, turnFrames = 0;
+  const hideArrows = () => { $("arL").classList.remove("show"); $("arR").classList.remove("show"); };
+  hideArrows();
   if (ch.type === "blink") setInstr("👁 Ko'zingizni 2–3 marta sekin qisib oching", "Kameraga qarab turing");
   else {
     setInstr(ch.side === "L" ? "⬅️ Boshingizni ekranda chapga buring" : "➡️ Boshingizni ekranda o'ngga buring",
-             "Keyin yana to'g'ri qarang");
+             "Boshingizni sezilarli buring, so'ng to'xtang");
     $(ch.side === "L" ? "arL" : "arR").classList.add("show");
   }
   while (performance.now() - t0 < STEP_TIMEOUT) {
     const res = await detectOnce(false);
     const f = checkFace(res);
-    if (!f.ok) { setRing("bad"); $("sub2").textContent = f.why; eyesOpenFrames = 0; turnFrames = 0; continue; }
+    if (!f.ok) { setRing("bad"); $("sub2").textContent = f.why; turnFrames = 0; continue; }
     setRing("good");
+    $("sub2").textContent = "";
     const lm = f.r.landmarks;
+    const e = eyeAspect(lm), y = yawRatio(lm);
+    if (SHOW_DEBUG) $("dbg").textContent = "ko'z " + e.toFixed(2) + "/" + base.ear.toFixed(2) +
+      " · burilish " + y.toFixed(2) + "/" + base.yaw.toFixed(2);
     if (ch.type === "blink") {
-      const e = eyeAspect(lm);
-      if (!closedSeen) { eyesOpenFrames = e > 0.25 ? eyesOpenFrames + 1 : 0; if (eyesOpenFrames >= 3 && e < 0.2) closedSeen = true; }
-      else if (e > 0.24) { $("arL").classList.remove("show"); $("arR").classList.remove("show"); return true; }
+      // ko'z o'z normasiga nisbatan sezilarli yopilib, qayta ochilishi kerak
+      if (!closed) { if (e < base.ear * 0.78) closed = true; }
+      else if (e > base.ear * 0.88) { hideArrows(); return true; }
     } else {
-      const y = yawRatio(lm);      // xom kadrda; ekran oynasi teskari
-      const want = ch.side === "L" ? y > 0.62 : y < 0.38;
-      if (!turned) { turnFrames = want ? turnFrames + 1 : 0; if (turnFrames >= 2) turned = true; }
-      else if (y > 0.42 && y < 0.58) { $("arL").classList.remove("show"); $("arR").classList.remove("show"); return true; }
-      else $("sub2").textContent = "Endi yana to'g'ri qarang";
+      // bosh normadan sezilarli burilsa (istalgan tomonga) hisoblanadi
+      const delta = Math.abs(y - base.yaw);
+      turnFrames = delta > 0.12 ? turnFrames + 1 : 0;
+      if (turnFrames >= 2) { hideArrows(); return true; }
     }
   }
-  $("arL").classList.remove("show"); $("arR").classList.remove("show");
+  hideArrows();
   return false;
 }
 
 async function waitStableFace(maxMs = 15000) {
-  const t0 = performance.now(); let good = 0;
+  const t0 = performance.now(); let good = 0; const ears = [], yaws = [];
   while (performance.now() - t0 < maxMs) {
     const res = await detectOnce(true);
     const f = checkFace(res);
-    if (!f.ok) { setRing("bad"); $("sub2").textContent = f.why; good = 0; continue; }
+    if (!f.ok) { setRing("bad"); $("sub2").textContent = f.why; good = 0; ears.length = yaws.length = 0; continue; }
     const y = yawRatio(f.r.landmarks);
-    if (y < 0.4 || y > 0.6) { setRing("bad"); $("sub2").textContent = "To'g'ri qarang"; good = 0; continue; }
+    if (y < 0.34 || y > 0.66) { setRing("bad"); $("sub2").textContent = "To'g'ri qarang"; good = 0; ears.length = yaws.length = 0; continue; }
     setRing("good"); good++;
-    if (good >= 2) return res[0].descriptor ? Array.from(res[0].descriptor) : null;
+    ears.push(eyeAspect(f.r.landmarks)); yaws.push(y);
+    if (good >= 3) {
+      const m = (a) => a.reduce((p, c) => p + c, 0) / a.length;
+      base = { ear: Math.max(0.18, m(ears)), yaw: m(yaws) };
+      return res[0].descriptor ? Array.from(res[0].descriptor) : null;
+    }
   }
   return null;
 }
@@ -286,7 +298,7 @@ async function captureFinal() {
     const f = checkFace(res);
     if (!f.ok) { setRing("bad"); $("sub2").textContent = f.why; continue; }
     const y = yawRatio(f.r.landmarks);
-    if (y < 0.4 || y > 0.6) { setRing("bad"); $("sub2").textContent = "To'g'ri qarang"; continue; }
+    if (Math.abs(y - base.yaw) > 0.08) { setRing("bad"); $("sub2").textContent = "To'g'ri qarang"; continue; }
     setRing("good");
     list.push(Array.from(res[0].descriptor));
     await sleep(120);
@@ -300,7 +312,7 @@ async function captureFinal() {
 function finish(ok, msg) {
   stopCamera();
   $("stage").classList.remove("on");
-  show("steps", false); setBar(0); setInstr("", "");
+  show("steps", false); setBar(0); setInstr("", ""); $("dbg").textContent = "";
   $("resultMsg").textContent = msg;
   $("resultMsg").className = "msg " + (ok ? "ok" : "bad");
   show("result", true); show("intro", false);
@@ -341,7 +353,9 @@ async function run() {
     const chs = makeChallenges();
     for (let i = 0; i < chs.length; i++) {
       const ok = await runChallenge(chs[i]);
-      if (!ok) return finish(false, "Jonlilik tekshiruvi o'tmadi. Qayta urinib ko'ring.");
+      if (!ok) return finish(false, chs[i].type === "blink"
+        ? "Ko'z qisish aniqlanmadi. Yorug'roq joyda, ko'zoynaksiz qayta urinib ko'ring."
+        : "Boshni burish aniqlanmadi. Boshingizni sezilarli buring.");
       haptic("success");
       setDots(2 + i, 2 + i < 3 ? 2 + i : -1);
       setRing("good");
