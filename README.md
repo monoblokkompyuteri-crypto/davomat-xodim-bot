@@ -46,5 +46,5 @@ Bot bitta jarayonda ham Telegram botni, ham Mini App veb-serverini ishga tushira
   Admin Face ID ni tiklasa yoki rad etsa, deskriptor va rasm bazadan o'chiriladi.
 - Yuz modellari `webapp/` papkasida (face-api.js, MIT litsenziya), tashqi serverlardan yuklanmaydi.
 
-
+v2
 
