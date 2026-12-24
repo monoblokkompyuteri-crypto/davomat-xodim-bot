@@ -45,3 +45,6 @@ Bot bitta jarayonda ham Telegram botni, ham Mini App veb-serverini ishga tushira
 - Saqlanadigan ma'lumot: yuz deskriptori (128 ta son) va ro'yxatdan o'tkazish rasmi. Har bir kirish/chiqishda rasm saqlanmaydi.
   Admin Face ID ni tiklasa yoki rad etsa, deskriptor va rasm bazadan o'chiriladi.
 - Yuz modellari `webapp/` papkasida (face-api.js, MIT litsenziya), tashqi serverlardan yuklanmaydi.
+
+
+
