@@ -1,24 +1,30 @@
 """
-O'qituvchilar davomati Telegram boti (geo joylashuv asosida).
+O'qituvchilar davomati Telegram boti (Face ID + geo joylashuv, Telegram Mini App).
 
+- Kirish/chiqish Telegram Mini App orqali: old kamera bilan yuz tekshiruvi (jonlilik: ko'z qisish va
+  boshni burish) + maktab hududida ekanini GPS orqali tekshirish.
+- Yuz bir marta ro'yxatdan o'tkaziladi (admin rasmni ko'rib tasdiqlaydi), keyin har safar solishtiriladi.
 - Bir nechta bino (asosiy maktab va filiallar): har birining joylashuvi va radiusi alohida.
-- Har bir xodim o'z binosiga biriktiriladi; masofa o'sha binogacha hisoblanadi.
-- Radius ichida: 🟢 "Siz bino ichidasiz" + tasdiqlash tugmasi; tashqarida: 🔴.
 - Har bir xodimning shaxsiy haftalik ish jadvali (dars yuklamasiga qarab).
-- Jonli joylashuv (Live Location) orqali ish vaqtida hududdan chiqib ketishni nazorat qilish.
-- Admin: binolar, umumiy ish vaqti, xodim jadvali, keldi-ketdini tahrirlash,
+- Admin: binolar, umumiy ish vaqti, xodim jadvali, keldi-ketdini tahrirlash, Face ID tasdiqlash/tiklash,
   bugungi hisobot (bino bo'yicha), Excel hisobot.
 """
 import asyncio
+import base64
+import hashlib
+import hmac
 import io
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import sqlite3
 import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
+from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -28,7 +34,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, KeyboardButton, Message,
-                           ReplyKeyboardMarkup, ReplyKeyboardRemove)
+                           ReplyKeyboardMarkup, ReplyKeyboardRemove, WebAppInfo)
+from aiohttp import web
 from dotenv import load_dotenv
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -39,9 +46,15 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 DB_PATH = os.getenv("DB_PATH", "davomat.db")
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tashkent"))
-CONFIRM_TIMEOUT = 120                                   # tasdiqlash tugmasi amal qilish vaqti (soniya)
 NOTIFY_ADMINS = os.getenv("NOTIFY_ADMINS", "0") == "1"  # har bir keldi/ketdi adminga yuborilsinmi
-EXIT_BUFFER = int(os.getenv("EXIT_BUFFER", "15"))       # GPS tebranishi uchun qo'shimcha metr
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")   # Mini App uchun ochiq HTTPS manzil
+PORT = int(os.getenv("PORT", "8080"))                          # veb-server porti (Railway PORT beradi)
+FACE_THRESHOLD = float(os.getenv("FACE_THRESHOLD", "0.5"))     # yuz masofasi chegarasi (kichik = qattiqroq)
+MAX_ACCURACY = float(os.getenv("MAX_ACCURACY", "100"))         # GPS aniqligi shundan yomon bo'lsa rad etiladi (m)
+FACE_AUTO_APPROVE = os.getenv("FACE_AUTO_APPROVE", "0") == "1" # 1 = yangi yuz admin tasdig'isiz qabul qilinadi
+SESSION_TTL = 300                                              # Mini App sessiyasi amal qilish vaqti (soniya)
+WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
+BUILD_ID = str(int(time.time()))                               # Mini App keshini yangilash uchun
 
 DEFAULTS = {
     "radius": "30",
@@ -69,9 +82,6 @@ CREATE TABLE IF NOT EXISTS attendance(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, day TEXT,
     check_in TEXT, in_dist REAL, check_out TEXT, out_dist REAL,
     early_exit INTEGER DEFAULT 0, UNIQUE(user_id, day));
-CREATE TABLE IF NOT EXISTS zone_events(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, day TEXT,
-    left_at TEXT, back_at TEXT, max_dist REAL);
 CREATE TABLE IF NOT EXISTS buildings(
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, lat REAL, lon REAL, radius INTEGER DEFAULT 30);
 """)
@@ -97,7 +107,11 @@ def set_setting(key, value):
 _add_column("teachers", "schedule", "TEXT")
 _add_column("teachers", "building_id", "INTEGER")
 _add_column("attendance", "edited", "INTEGER DEFAULT 0")   # 1 = admin tahriri, 2 = avtomatik chiqish
-_add_column("attendance", "live", "INTEGER DEFAULT 0")     # 1 = jonli joylashuv yoqilgan
+_add_column("attendance", "face_dist", "REAL")             # Face ID masofasi (bo'sh = admin tahriri)
+_add_column("teachers", "face_desc", "TEXT")               # yuz deskriptori (128 ta son, JSON)
+_add_column("teachers", "face_photo", "BLOB")              # ro'yxatdan o'tkazishdagi rasm (admin ko'rishi uchun)
+_add_column("teachers", "face_status", "TEXT")             # NULL/none | pending | approved
+_add_column("teachers", "face_at", "TEXT")
 if not db.execute("SELECT 1 FROM buildings").fetchone():
     _lat, _lon = get_setting("school_lat"), get_setting("school_lon")
     db.execute("INSERT INTO buildings(name,lat,lon,radius) VALUES(?,?,?,?)",
@@ -120,15 +134,6 @@ def active_teachers(bid=None):
 
 def get_att(uid, day):
     return db.execute("SELECT * FROM attendance WHERE user_id=? AND day=?", (uid, day)).fetchone()
-
-
-def open_zone_event(uid, day):
-    return db.execute("SELECT * FROM zone_events WHERE user_id=? AND day=? AND back_at IS NULL "
-                      "ORDER BY id DESC LIMIT 1", (uid, day)).fetchone()
-
-
-def zone_count(uid, day):
-    return db.execute("SELECT COUNT(*) c FROM zone_events WHERE user_id=? AND day=?", (uid, day)).fetchone()["c"]
 
 
 # ----------------------------- BINOLAR -----------------------------
@@ -342,9 +347,8 @@ def parse_att_edit(text):
 
 
 # ----------------------------- KLAVIATURALAR -----------------------------
-BTN_LOC = "📍 Joylashuvni yuborish"
+BTN_FACE = "📸 Face ID: kelish / ketish"
 BTN_MY = "📊 Davomatim va jadvalim"
-BTN_LIVE = "📡 Jonli kuzatuvni yoqish"
 BTN_TODAY = "📋 Bugungi hisobot"
 BTN_EXCEL = "📅 Excel hisobot"
 BTN_SCHOOL = "🏫 Binolar"
@@ -352,17 +356,9 @@ BTN_SETTINGS = "⚙️ Sozlamalar"
 BTN_TEACHERS = "👥 Xodimlar"
 BTN_CANCEL = "❌ Bekor qilish"
 
-LIVE_HELP = ("📡 <b>Jonli joylashuvni yoqish</b> (ish vaqtida hududdan chiqib ketishni nazorat qilish uchun):\n\n"
-             "1. Shu chatda 📎 (qisqich) belgisini bosing\n"
-             "2. <b>Joylashuv</b> (Location) ni tanlang\n"
-             "3. <b>Jonli joylashuvni ulashish</b> (Share Live Location) ni bosing\n"
-             "4. Muddatni <b>8 soat</b> (yoki \"o'zim o'chirgunimcha\") qilib tanlang\n\n"
-             "Binodan uzoqlashsangiz, bot avtomatik ogohlantiradi va adminga xabar beradi.\n"
-             "<i>Telefonda Telegram'ga joylashuvdan doim foydalanish (fon rejimi) ruxsatini bering.</i>")
-
 teacher_kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
-    [KeyboardButton(text=BTN_LOC, request_location=True)],
-    [KeyboardButton(text=BTN_LIVE), KeyboardButton(text=BTN_MY)],
+    [KeyboardButton(text=BTN_FACE)],
+    [KeyboardButton(text=BTN_MY)],
 ])
 admin_kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_EXCEL)],
@@ -405,7 +401,6 @@ class Adm(StatesGroup):
 
 router = Router()
 bot: Bot | None = None
-PENDING: dict[int, dict] = {}   # tasdiqlanishi kutilayotgan kirish/chiqish
 
 
 def is_admin(uid):
@@ -471,8 +466,7 @@ async def cmd_start(m: Message, state: FSMContext):
     if t and t["status"] == "active":
         return await m.answer(f"👋 Assalomu alaykum, {t['full_name']}!\n"
                               f"🏫 Binongiz: {bname(t['building_id'])}\n"
-                              f"Kelganda va ketishda <b>{BTN_LOC}</b> tugmasini bosing.\n"
-                              f"Kirishni tasdiqlagach, <b>{BTN_LIVE}</b> ni ham yoqing.",
+                              f"{face_hint(t)}",
                               reply_markup=teacher_kb)
     if t and t["status"] == "pending":
         return await m.answer("⏳ Arizangiz admin tasdig'ini kutmoqda.")
@@ -599,7 +593,7 @@ async def cb_restore(c: CallbackQuery):
     db.execute("UPDATE teachers SET status='active' WHERE user_id=?", (uid,))
     db.commit()
     await safe_send(uid, f"🎉 Admin sizni tizimga qayta tikladi! (🏫 {bname(t['building_id'])})\n"
-                         f"Kelganda va ketishda <b>{BTN_LOC}</b> tugmasini bosing.", reply_markup=teacher_kb)
+                         f"{face_hint(get_teacher(uid))}", reply_markup=teacher_kb)
     await c.answer(f"{t['full_name']} qayta tiklandi", show_alert=True)
     await show_blocked(c.message, int(bid))
 
@@ -621,7 +615,7 @@ async def cb_teacher_status(c: CallbackQuery):
                                   reply_markup=ikb([[("🗓 Ish jadvalini kiritish", f"sched:{uid}")],
                                                     [("👤 Xodim sahifasi", f"t:{uid}")]]))
         await safe_send(uid, f"🎉 Siz tasdiqlandingiz! (🏫 {bname(t['building_id'])})\n"
-                             f"Kelganda va ketishda <b>{BTN_LOC}</b> tugmasini bosing.", reply_markup=teacher_kb)
+                             f"{face_hint(get_teacher(uid))}", reply_markup=teacher_kb)
     elif action == "reject":
         await c.message.edit_text(f"❌ Rad etildi: <b>{t['full_name']}</b>\n"
                                   f"Xodimga ma'lumotlarini to'g'irlab qayta ro'yxatdan o'tish imkoni berildi.")
@@ -632,170 +626,347 @@ async def cb_teacher_status(c: CallbackQuery):
     await c.answer()
 
 
-# ----------------------------- O'QITUVCHI: JOYLASHUV VA TASDIQLASH -----------------------------
-@router.message(StateFilter(None), F.location)
-async def on_location(m: Message):
-    uid = m.from_user.id
-    t = get_teacher(uid)
+# ----------------------------- FACE ID (TELEGRAM MINI APP) -----------------------------
+FACE_LABELS = {"none": "olinmagan", "pending": "admin tasdig'ida", "approved": "tasdiqlangan ✅"}
+SESSIONS: dict[int, dict] = {}    # uid -> {"nonce", "ts"}: bir martalik sessiya (qayta yuborishdan himoya)
+SUBMITS: dict[int, list] = {}     # uid -> so'nggi urinishlar vaqti (tezlik cheklovi)
+FAILS: dict[tuple, int] = {}      # (uid, kun) -> yuz mos kelmagan urinishlar soni
+
+
+def webapp_url():
+    return f"{WEBAPP_URL}/app?v={BUILD_ID}"
+
+
+def face_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="📸 Face ID ni ochish", web_app=WebAppInfo(url=webapp_url()))]])
+
+
+def face_hint(t):
+    fs = (t["face_status"] if t else None) or "none"
+    if fs == "none":
+        return (f"📸 Avval yuzingizni ro'yxatdan o'tkazing: <b>{BTN_FACE}</b> tugmasini bosing "
+                f"(maktab hududida bo'lishingiz kerak).")
+    if fs == "pending":
+        return "⏳ Yuzingiz admin tasdig'ini kutmoqda."
+    return f"Kelganda va ketishda <b>{BTN_FACE}</b> tugmasini bosing."
+
+
+def face_mode(t):
+    """none/pending/approved va bugungi holatga qarab: enroll | pending | in | out | done."""
+    fs = t["face_status"] or "none"
+    if fs == "none":
+        return "enroll"
+    if fs == "pending":
+        return "pending"
+    rec = get_att(t["user_id"], now().date().isoformat())
+    if rec and rec["check_out"]:
+        return "done"
+    return "out" if rec and rec["check_in"] else "in"
+
+
+def validate_init_data(init_data, max_age=6 * 3600):
+    """Telegram Mini App initData imzosini tekshiradi. To'g'ri bo'lsa user dict, aks holda None."""
+    try:
+        pairs = dict(parse_qsl(init_data or "", keep_blank_values=True, strict_parsing=True))
+    except ValueError:
+        return None
+    got = pairs.pop("hash", None)
+    if not got:
+        return None
+    check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, got):
+        return None
+    try:
+        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+            return None
+        user = json.loads(pairs["user"])
+        return user if isinstance(user.get("id"), int) else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def face_distance(a, b):
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def parse_descriptor(v):
+    if not isinstance(v, list) or len(v) != 128:
+        return None
+    try:
+        out = [float(x) for x in v]
+    except (TypeError, ValueError):
+        return None
+    return out if all(math.isfinite(x) and abs(x) < 5 for x in out) else None
+
+
+def parse_photo(v):
+    """'data:image/jpeg;base64,...' -> JPEG baytlar (yoki None)."""
+    if not isinstance(v, str) or "," not in v or len(v) > 400_000:
+        return None
+    try:
+        raw = base64.b64decode(v.split(",", 1)[1], validate=True)
+    except ValueError:
+        return None
+    return raw if raw[:3] == b"\xff\xd8\xff" else None
+
+
+def new_session(uid):
+    nonce = secrets.token_urlsafe(16)
+    SESSIONS[uid] = {"nonce": nonce, "ts": time.time()}
+    return nonce
+
+
+def jerr(uid, msg, status=200, **extra):
+    """Xato javobi; yangi sessiya bilan (foydalanuvchi qayta urinishi mumkin)."""
+    data = {"ok": False, "error": msg, **extra}
+    if uid:
+        data["nonce"] = new_session(uid)
+    return web.json_response(data, status=status)
+
+
+async def read_auth(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return None, None, web.json_response({"ok": False, "error": "So'rov noto'g'ri."}, status=400)
+    user = validate_init_data(body.get("initData")) if isinstance(body, dict) else None
+    if not user:
+        return None, None, web.json_response({"ok": False, "error": "Telegram orqali qayta oching."}, status=401)
+    t = get_teacher(user["id"])
     if not t or t["status"] != "active":
-        return await m.answer("Siz ro'yxatdan o'tmagansiz yoki hali tasdiqlanmagansiz. /start ni bosing.")
-    if m.forward_origin or m.via_bot or m.venue:
-        return await m.answer("❗ Uzatilgan (forward) yoki xaritadan tanlangan joy qabul qilinmaydi.\n"
-                              f"Faqat <b>{BTN_LOC}</b> tugmasi orqali yuboring.", reply_markup=teacher_kb)
+        return None, None, web.json_response(
+            {"ok": False, "error": "Siz xodim sifatida tasdiqlanmagansiz. Botda /start ni bosing."}, status=403)
+    return t, body, None
+
+
+def mode_info(t, mode):
+    n = now()
+    h = hours_for(t["user_id"], n.date())
+    if mode == "in":
+        return ("ℹ️ Jadvalingiz bo'yicha bugun dam olish kuni." if not h
+                else f"🗓 Bugungi ish vaqtingiz: {fmt_hours(h)}")
+    if mode == "out" and h and now_minutes() < hm_to_minutes(h[1]):
+        return f"⚠️ Ish vaqtingiz hali tugamagan (tugash: {h[1]}). Chiqsangiz, erta ketgan deb belgilanadi."
+    return ""
+
+
+async def api_status(request):
+    t, _, err = await read_auth(request)
+    if err:
+        return err
+    uid = t["user_id"]
+    mode = face_mode(t)
+    return web.json_response({"ok": True, "name": t["full_name"], "building": bname(t["building_id"]),
+                              "mode": mode, "info": mode_info(t, mode), "nonce": new_session(uid)})
+
+
+def _rate_limited(uid):
+    ts = [x for x in SUBMITS.get(uid, []) if time.time() - x < 600]
+    ts.append(time.time())
+    SUBMITS[uid] = ts
+    return len(ts) > 12
+
+
+async def api_submit(request):
+    t, body, err = await read_auth(request)
+    if err:
+        return err
+    uid = t["user_id"]
+    if _rate_limited(uid):
+        return jerr(uid, "Juda ko'p urinish. Bir necha daqiqadan keyin qayta urinib ko'ring.", status=429)
+
+    sess = SESSIONS.pop(uid, None)
+    nonce = body.get("nonce")
+    if (not sess or not isinstance(nonce, str) or not secrets.compare_digest(sess["nonce"], nonce)
+            or time.time() - sess["ts"] > SESSION_TTL):
+        return jerr(uid, "Sessiya eskirdi. Qaytadan urinib ko'ring.")
+
+    mode = face_mode(t)
+    if mode == "pending":
+        return jerr(uid, "Yuzingiz admin tasdig'ida. Tasdiqlangach xabar olasiz.")
+    if mode == "done":
+        return jerr(uid, "Bugungi davomat allaqachon yakunlangan.")
+
+    desc = parse_descriptor(body.get("descriptor"))
+    if not desc:
+        return jerr(uid, "Yuz ma'lumoti noto'g'ri. Qayta urinib ko'ring.")
+    try:
+        lat, lon = float(body.get("lat")), float(body.get("lon"))
+        acc = float(body.get("acc") if body.get("acc") is not None else 0)
+    except (TypeError, ValueError):
+        return jerr(uid, "Joylashuv aniqlanmadi. GPS ni yoqib, ruxsat bering.")
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180) or not math.isfinite(acc):
+        return jerr(uid, "Joylashuv noto'g'ri.")
+
     b = teacher_building(t)
     if not b or b["lat"] is None:
-        return await m.answer("⚠️ Binongiz joylashuvi hali admin tomonidan kiritilmagan.")
-
-    is_live = bool(m.location.live_period)
-    d = distance_m(m.location.latitude, m.location.longitude, b["lat"], b["lon"])
+        return jerr(uid, "Binongiz joylashuvi hali admin tomonidan kiritilmagan.")
+    if acc > MAX_ACCURACY:
+        return jerr(uid, f"GPS aniqligi past ({acc:.0f} m). Ochiq joyga chiqib, qayta urinib ko'ring.")
+    d = distance_m(lat, lon, b["lat"], b["lon"])
     radius = float(b["radius"])
-    n = now()
-    day = n.date().isoformat()
-    rec = get_att(uid, day)
-    h = hours_for(uid, n.date())
-
-    if rec and rec["check_out"]:
-        return await m.answer(f"ℹ️ Bugungi davomat yakunlangan.\n"
-                              f"Kirish: {rec['check_in'][:5]}  •  Chiqish: {rec['check_out'][:5]}")
-
-    # Kirgandan keyin yoqilgan jonli joylashuv -> faqat kuzatuvni boshlaymiz
-    if is_live and rec and rec["check_in"]:
-        db.execute("UPDATE attendance SET live=1 WHERE id=?", (rec["id"],))
-        db.commit()
-        await m.answer("📡 <b>Jonli kuzatuv yoqildi.</b>\nIsh vaqtida binodan uzoqlashsangiz, ogohlantiraman.\n"
-                       "Ketishda <b>📍 Joylashuvni yuborish</b> orqali chiqishni tasdiqlang.")
-        return await track_live(uid, m.location.latitude, m.location.longitude)
-
-    action = "out" if rec and rec["check_in"] else "in"
     if d > radius:
-        return await m.answer(f"🔴 <b>Siz bino ichida emassiz!</b>\n\n"
-                              f"🏫 {b['name']}\n"
-                              f"📏 Binogacha masofa: <b>{d:.0f} m</b> (ruxsat: {radius:.0f} m)\n"
-                              f"Bino ichiga kirib, qaytadan joylashuv yuboring.\n\n"
-                              f"<i>Maslahat: telefonda GPS yoqilganini tekshiring.</i>")
+        return jerr(uid, f"Siz bino ichida emassiz: {d:.0f} m (ruxsat: {radius:.0f} m). "
+                         f"Maktab hududiga kirib, qayta urinib ko'ring.")
 
-    PENDING[uid] = {"action": action, "dist": d, "ts": time.time(), "live": is_live}
-    head = (f"🟢 <b>Siz bino ichidasiz</b>\n🏫 {b['name']}\n📏 Masofa: {d:.0f} m\n🕐 Vaqt: {n:%H:%M}\n"
-            f"🗓 Bugungi ish vaqtingiz: {fmt_hours(h)}\n\n")
-    if action == "in":
-        note = "" if h else "ℹ️ Jadvalingiz bo'yicha bugun dam olish kuni.\n"
-        await m.answer(head + note + "Kirishni tasdiqlang 👇",
-                       reply_markup=ikb([[("✅ Kirishni tasdiqlash", "confirm:in")]]))
-    elif h and now_minutes() < hm_to_minutes(h[1]):
-        await m.answer(head + f"⚠️ Ish vaqtingiz hali tugamagan (tugash: {h[1]}).\n"
-                              f"Chiqsangiz, <b>erta ketgan</b> deb belgilanadi.",
-                       reply_markup=ikb([[("⚠️ Erta chiqishni tasdiqlash", "confirm:out")]]))
-    else:
-        await m.answer(head + "Chiqishni tasdiqlang 👇", reply_markup=ikb([[("✅ Chiqishni tasdiqlash", "confirm:out")]]))
-
-
-@router.callback_query(F.data.startswith("confirm:"))
-async def cb_confirm(c: CallbackQuery):
-    uid = c.from_user.id
-    action = c.data.split(":")[1]
-    p = PENDING.pop(uid, None)
-    if not p or p["action"] != action or time.time() - p["ts"] > CONFIRM_TIMEOUT:
-        await c.message.edit_text("⌛ Tasdiqlash vaqti o'tdi. Joylashuvni qaytadan yuboring.")
-        return await c.answer()
-    t = get_teacher(uid)
     n = now()
     day, hms = n.date().isoformat(), n.strftime("%H:%M:%S")
+
+    # ---------- Yuzni ro'yxatdan o'tkazish ----------
+    if mode == "enroll":
+        photo = parse_photo(body.get("photo"))
+        if not photo:
+            return jerr(uid, "Rasm olinmadi. Qayta urinib ko'ring.")
+        status = "approved" if FACE_AUTO_APPROVE else "pending"
+        db.execute("UPDATE teachers SET face_desc=?, face_photo=?, face_status=?, face_at=? WHERE user_id=?",
+                   (json.dumps(desc), photo, status, n.isoformat(), uid))
+        db.commit()
+        if status == "pending":
+            for aid in ADMIN_IDS:
+                try:
+                    await bot.send_photo(
+                        aid, BufferedInputFile(photo, filename="face.jpg"),
+                        caption=f"🙂 <b>Yangi Face ID</b>\n{who(t)}\n📱 {t['phone']}\n\n"
+                                f"Rasmdagi odam shu xodimmi?",
+                        reply_markup=ikb([[("✅ Tasdiqlash", f"faceok:{uid}"), ("❌ Rad etish", f"faceno:{uid}")]]))
+                except Exception as e:
+                    log.warning("Adminga rasm yuborilmadi %s: %s", aid, e)
+            await safe_send(uid, "📸 Yuzingiz qabul qilindi va admin tasdig'iga yuborildi. Tasdiqlangach xabar olasiz.")
+            return web.json_response({"ok": True, "message": "Yuzingiz admin tasdig'iga yuborildi. "
+                                                             "Tasdiqlangach botdan xabar olasiz."})
+        await safe_send(uid, "✅ Face ID ro'yxatdan o'tkazildi. Endi kelganda va ketishda tugmani bosing.",
+                        reply_markup=teacher_kb)
+        return web.json_response({"ok": True, "message": "Face ID ro'yxatdan o'tkazildi ✅"})
+
+    # ---------- Kirish / chiqish: yuzni solishtirish ----------
+    try:
+        ref = json.loads(t["face_desc"])
+        dist = face_distance(desc, ref)
+    except (TypeError, ValueError):
+        return jerr(uid, "Saqlangan yuz ma'lumoti buzilgan. Admin Face ID ni tiklashi kerak.")
+    if dist > FACE_THRESHOLD:
+        k = (uid, day)
+        FAILS[k] = FAILS.get(k, 0) + 1
+        if FAILS[k] == 3:
+            await notify_admins(f"⚠️ <b>{who(t)}</b>: bugun yuz 3 marta mos kelmadi ({n:%H:%M}).")
+        return jerr(uid, "Yuz mos kelmadi. Yaxshi yoritilgan joyda, ko'zoynak/niqobsiz qayta urinib ko'ring.")
+    FAILS.pop((uid, day), None)
+
     rec = get_att(uid, day)
     h = hours_for(uid, n.date())
-
-    if action == "in":
-        if rec and rec["check_in"]:
-            await c.message.edit_text(f"ℹ️ Kirish allaqachon qayd etilgan: {rec['check_in'][:5]}")
-            return await c.answer()
-        db.execute("INSERT INTO attendance(user_id,day,check_in,in_dist,live) VALUES(?,?,?,?,?)",
-                   (uid, day, hms, p["dist"], 1 if p.get("live") else 0))
+    if mode == "in":
+        db.execute("INSERT INTO attendance(user_id,day,check_in,in_dist,face_dist) VALUES(?,?,?,?,?)",
+                   (uid, day, hms, d, dist))
         db.commit()
         late = late_minutes(hms, h[0] if h else None)
         extra = f"\n⏰ Kechikish: <b>{late} daqiqa</b>" if late else ("\n👍 O'z vaqtida" if h else "")
-        await c.message.edit_text(f"✅ <b>Kirish tasdiqlandi</b>\n🕐 {n:%H:%M}  •  📏 {p['dist']:.0f} m{extra}")
-        if not p.get("live"):
-            await c.message.answer(LIVE_HELP)
+        await safe_send(uid, f"✅ <b>Kirish qayd etildi</b>\n🕐 {n:%H:%M}  •  📏 {d:.0f} m{extra}",
+                        reply_markup=teacher_kb)
         if NOTIFY_ADMINS:
             await notify_admins(f"🟢 {who(t)} keldi — {n:%H:%M}" + (f" (⏰ {late} daq kechikdi)" if late else ""))
+        msg = f"Kirish qayd etildi — {n:%H:%M}" + (f" (kechikish: {late} daq)" if late else "")
     else:
-        if not rec or not rec["check_in"] or rec["check_out"]:
-            await c.message.edit_text("ℹ️ Chiqishni qayd etib bo'lmadi. Joylashuvni qayta yuboring.")
-            return await c.answer()
         early = 1 if h and now_minutes() < hm_to_minutes(h[1]) else 0
-        db.execute("UPDATE attendance SET check_out=?, out_dist=?, early_exit=? WHERE id=?",
-                   (hms, p["dist"], early, rec["id"]))
-        db.execute("UPDATE zone_events SET back_at=? WHERE user_id=? AND day=? AND back_at IS NULL", (hms, uid, day))
+        db.execute("UPDATE attendance SET check_out=?, out_dist=?, early_exit=?, face_dist=? WHERE id=?",
+                   (hms, d, early, dist, rec["id"]))
         db.commit()
-        await c.message.edit_text(f"✅ <b>Chiqish tasdiqlandi</b>\n🕐 {n:%H:%M}  •  "
-                                  f"Ishlagan vaqt: {worked(rec['check_in'], hms)}"
-                                  + ("\n⚠️ Erta ketish sifatida belgilandi" if early else "\nXayr, yaxshi dam oling! 👋")
-                                  + ("\n\n📡 Jonli joylashuvni endi o'chirishingiz mumkin." if rec["live"] else ""))
+        await safe_send(uid, f"✅ <b>Chiqish qayd etildi</b>\n🕐 {n:%H:%M}  •  "
+                             f"Ishlagan vaqt: {worked(rec['check_in'], hms)}"
+                             + ("\n⚠️ Erta ketish sifatida belgilandi" if early else "\nXayr, yaxshi dam oling! 👋"),
+                        reply_markup=teacher_kb)
         if NOTIFY_ADMINS:
             await notify_admins(f"🚪 {who(t)} ketdi — {n:%H:%M}" + (" (⚠️ erta)" if early else ""))
-    await c.answer("Tasdiqlandi ✅")
+        msg = f"Chiqish qayd etildi — {n:%H:%M}" + (" (erta ketish)" if early else "")
+    return web.json_response({"ok": True, "message": msg})
 
 
-# ----------------------------- JONLI JOYLASHUV: HUDUDDAN CHIQISHNI NAZORAT -----------------------------
-async def track_live(uid, lat, lon):
-    """Jonli joylashuvning har bir yangilanishida chaqiriladi."""
-    t = get_teacher(uid)
+async def page_app(request):
+    return web.FileResponse(WEBAPP_DIR / "index.html", headers={"Cache-Control": "no-store"})
+
+
+async def page_health(request):
+    return web.Response(text="ok")
+
+
+@web.middleware
+async def cache_mw(request, handler):
+    resp = await handler(request)
+    if request.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+    elif request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+async def start_web_server():
+    app = web.Application(client_max_size=1_000_000, middlewares=[cache_mw])
+    app.router.add_get("/", page_health)
+    app.router.add_get("/health", page_health)
+    app.router.add_get("/app", page_app)
+    app.router.add_post("/api/status", api_status)
+    app.router.add_post("/api/submit", api_submit)
+    app.router.add_static("/static/", WEBAPP_DIR, follow_symlinks=False)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    log.info("Veb-server %s portda ishga tushdi", PORT)
+    return runner
+
+
+@router.message(StateFilter(None), F.text == BTN_FACE)
+async def face_open(m: Message):
+    t = get_teacher(m.from_user.id)
     if not t or t["status"] != "active":
-        return
-    b = teacher_building(t)
-    if not b or b["lat"] is None:
-        return
-    n = now()
-    day = n.date().isoformat()
-    rec = get_att(uid, day)
-    if not rec or not rec["check_in"] or rec["check_out"]:
-        return  # faqat ishda bo'lgan vaqtda kuzatamiz
-    if not rec["live"]:
-        db.execute("UPDATE attendance SET live=1 WHERE id=?", (rec["id"],))
-    d = distance_m(lat, lon, b["lat"], b["lon"])
-    radius = float(b["radius"])
-    ev = open_zone_event(uid, day)
-    hms = n.strftime("%H:%M:%S")
-    h = hours_for(uid, n.date())
+        return await m.answer("Siz ro'yxatdan o'tmagansiz yoki hali tasdiqlanmagansiz. /start ni bosing.")
+    mode = face_mode(t)
+    if mode == "pending":
+        return await m.answer("⏳ Yuzingiz admin tasdig'ida. Tasdiqlangach xabar olasiz.")
+    if mode == "done":
+        r = get_att(t["user_id"], now().date().isoformat())
+        return await m.answer(f"ℹ️ Bugungi davomat yakunlangan.\nKirish: {r['check_in'][:5]}  •  "
+                              f"Chiqish: {r['check_out'][:5]}")
+    text = {"enroll": "📸 <b>Face ID ro'yxatdan o'tkazish</b>\nMaktab hududida turib, tugmani bosing va ko'rsatmalarga amal qiling.",
+            "in": "🟢 <b>Kirishni qayd etish</b>\nTugmani bosing — kamera va joylashuvga ruxsat bering.",
+            "out": "🚪 <b>Chiqishni qayd etish</b>\nTugmani bosing — kamera va joylashuvga ruxsat bering."}[mode]
+    info = mode_info(t, mode)
+    await m.answer(text + (f"\n\n{info}" if info else ""), reply_markup=face_kb())
 
-    if ev is None and d > radius + EXIT_BUFFER:
-        # Ish vaqti tugagan bo'lsa -> chiqishni avtomatik qayd etamiz
-        if not h or now_minutes() >= hm_to_minutes(h[1]):
-            db.execute("UPDATE attendance SET check_out=?, out_dist=?, early_exit=0, edited=2 WHERE id=?",
-                       (hms, d, rec["id"]))
-            db.commit()
-            await safe_send(uid, f"🚪 Siz hududdan chiqdingiz. Ish vaqti tugagani uchun chiqish "
-                                 f"<b>avtomatik qayd etildi</b> ({n:%H:%M}).\n📡 Jonli joylashuvni o'chirishingiz mumkin.")
+
+@router.callback_query(F.data.startswith(("faceok:", "faceno:", "facereset:")))
+async def cb_face_admin(c: CallbackQuery):
+    if not is_admin(c.from_user.id):
+        return await c.answer("Ruxsat yo'q", show_alert=True)
+    action, uid = c.data.split(":")
+    uid = int(uid)
+    t = get_teacher(uid)
+    if not t:
+        return await c.answer("Topilmadi", show_alert=True)
+    if action == "faceok":
+        if (t["face_status"] or "none") != "pending":
+            await c.answer("Bu ariza allaqachon ko'rib chiqilgan.", show_alert=True)
             return
-        db.execute("INSERT INTO zone_events(user_id,day,left_at,max_dist) VALUES(?,?,?,?)", (uid, day, hms, d))
+        db.execute("UPDATE teachers SET face_status='approved' WHERE user_id=?", (uid,))
         db.commit()
-        await safe_send(uid, f"🔴 <b>Siz hududdan chiqib ketdingiz!</b>\n\n"
-                             f"📏 Binodan masofa: {d:.0f} m\n🕐 Vaqt: {n:%H:%M}\n"
-                             f"Ish vaqtingiz {h[1]} da tugaydi. Iltimos, binoga qayting.")
-        await notify_admins(f"🔴 <b>{who(t)}</b> ish vaqtida hududdan chiqib ketdi\n"
-                            f"🕐 {n:%H:%M}  •  📏 {d:.0f} m")
-    elif ev is not None:
-        if d <= radius:
-            db.execute("UPDATE zone_events SET back_at=? WHERE id=?", (hms, ev["id"]))
-            db.commit()
-            mins = hm_to_minutes(hms) - hm_to_minutes(ev["left_at"])
-            await safe_send(uid, f"🟢 Hududga qaytdingiz ({n:%H:%M}). Tashqarida: {mins} daqiqa.")
-            await notify_admins(f"🟢 {who(t)} hududga qaytdi — {n:%H:%M} (tashqarida {mins} daq)")
-        elif d > (ev["max_dist"] or 0):
-            db.execute("UPDATE zone_events SET max_dist=? WHERE id=?", (d, ev["id"]))
-            db.commit()
-    else:
-        db.commit()
-
-
-@router.edited_message(F.location)
-async def on_live_update(m: Message):
-    if m.location.live_period:
-        await track_live(m.from_user.id, m.location.latitude, m.location.longitude)
-
-
-@router.message(StateFilter(None), F.text == BTN_LIVE)
-async def live_help(m: Message):
-    await m.answer(LIVE_HELP)
+        await c.message.edit_caption(caption=f"✅ Face ID tasdiqlandi: <b>{t['full_name']}</b>")
+        await safe_send(uid, f"✅ Face ID tasdiqlandi! Endi kelganda va ketishda <b>{BTN_FACE}</b> tugmasini bosing.",
+                        reply_markup=teacher_kb)
+        return await c.answer()
+    db.execute("UPDATE teachers SET face_desc=NULL, face_photo=NULL, face_status='none', face_at=NULL "
+               "WHERE user_id=?", (uid,))
+    db.commit()
+    if action == "faceno":
+        await c.message.edit_caption(caption=f"❌ Face ID rad etildi: <b>{t['full_name']}</b>")
+        await safe_send(uid, f"❌ Yuzingiz rad etildi. Iltimos, <b>{BTN_FACE}</b> orqali qaytadan oling.",
+                        reply_markup=teacher_kb)
+        return await c.answer()
+    await c.answer(f"{t['full_name']}: Face ID tiklandi", show_alert=True)
+    await safe_send(uid, f"🔄 Admin Face ID ni tiklab qo'ydi. Yuzingizni qaytadan ro'yxatdan o'tkazing: "
+                         f"<b>{BTN_FACE}</b>.", reply_markup=teacher_kb)
+    text, kb = teacher_card(uid)
+    await c.message.edit_text(text, reply_markup=kb)
 
 
 @router.message(StateFilter(None), F.text == BTN_MY)
@@ -812,11 +983,10 @@ async def my_attendance(m: Message):
         dd = date.fromisoformat(r["day"])
         h = hours_for(uid, dd)
         late = late_minutes(r["check_in"], h[0] if h else None)
-        zc = zone_count(uid, r["day"])
         lines.append(f"{dd:%d.%m}: {r['check_in'][:5] if r['check_in'] else '—'} → "
                      f"{r['check_out'][:5] if r['check_out'] else '—'}"
                      + (f" ⏰{late}d" if late else "") + (" ⚠️erta" if r["early_exit"] else "")
-                     + (f" 🚶{zc}x" if zc else ""))
+                     )
     if not rows:
         lines.append("Hali yozuvlar yo'q.")
     await m.answer("\n".join(lines))
@@ -1096,7 +1266,8 @@ def teacher_card(uid):
     text = (f"👤 <b>{t['full_name']}</b>\n📱 {t['phone']}\n🏫 {bname(t['building_id'])}\n\n"
             f"🗓 <b>Ish jadvali</b> ({'shaxsiy' if sched else 'umumiy'}):\n"
             f"{format_schedule(sched or general_schedule())}\n\n"
-            f"📍 Bugun: {today_txt}")
+            f"📍 Bugun: {today_txt}\n"
+            f"🙂 Face ID: {FACE_LABELS.get(t['face_status'] or 'none')}")
     rows = []
     if t["status"] == "pending":
         text = "⏳ <b>Ariza tasdiq kutmoqda</b>\n\n" + text
@@ -1106,6 +1277,8 @@ def teacher_card(uid):
         rows.append([("♻️ Umumiy jadvalga qaytarish", f"schedreset:{uid}")])
     if multi_building():
         rows.append([("🏫 Binoni o'zgartirish", f"tb:{uid}")])
+    if (t["face_status"] or "none") != "none":
+        rows.append([("🔄 Face ID ni qayta olish (tiklash)", f"facereset:{uid}")])
     rows += [[("✏️ Keldi-ketdini tahrirlash", f"edatt:{uid}")],
              [("🗑 Tizimdan chiqarish", f"block:{uid}")],
              [("⬅️ Ro'yxatga qaytish", f"tl:{t['building_id'] if multi_building() else 0}")]]
@@ -1273,7 +1446,6 @@ async def set_att(m: Message, state: FSMContext):
     await state.clear()
     if cin == "delete":
         db.execute("DELETE FROM attendance WHERE user_id=? AND day=?", (uid, day))
-        db.execute("DELETE FROM zone_events WHERE user_id=? AND day=?", (uid, day))
         db.commit()
         await m.answer(f"🗑 {t['full_name']} — {d:%d.%m.%Y} yozuvi o'chirildi.", reply_markup=admin_kb)
         return await safe_send(uid, f"ℹ️ Admin {d:%d.%m.%Y} kungi davomat yozuvingizni o'chirdi.")
@@ -1296,7 +1468,7 @@ async def today_report(m: Message):
         return
     n = now()
     day = n.date().isoformat()
-    tot = {"came": 0, "late": 0, "absent": 0, "off": 0, "left": 0}
+    tot = {"came": 0, "late": 0, "absent": 0, "off": 0}
     blocks = []
     for b in all_buildings():
         ts = active_teachers(b["id"])
@@ -1321,20 +1493,16 @@ async def today_report(m: Message):
             tot["came"] += 1
             late = late_minutes(r["check_in"], h[0] if h else None)
             tot["late"] += 1 if late else 0
-            zc = zone_count(uid, day)
-            tot["left"] += 1 if zc else 0
-            outside = open_zone_event(uid, day) is not None
-            icon = "🔴" if outside else ("⏰" if late else "🟢")
-            out = r["check_out"][:5] if r["check_out"] else ("hududdan tashqarida" if outside else "ishda")
+            icon = "⏰" if late else "🟢"
+            out = r["check_out"][:5] if r["check_out"] else "ishda"
             lines.append(f"{icon} {t['full_name']}: {r['check_in'][:5]} → {out}"
                          + (f" (kech. {late} daq)" if late else "") + (" ⚠️erta" if r["early_exit"] else "")
-                         + (f" 🚶{zc}x" if zc else "") + (" 📡" if r["live"] else "")
-                         + (" ✏️" if r["edited"] == 1 else "") + (" 🤖" if r["edited"] == 2 else ""))
+                         + (" 🙂" if r["face_dist"] is not None else "") + (" ✏️" if r["edited"] == 1 else ""))
         blocks.append(f"\n🏫 <b>{b['name']}</b> — keldi {cnt['came']}, kelmadi {cnt['absent']}\n" + "\n".join(lines))
     head = (f"📋 <b>Bugungi davomat — {n:%d.%m.%Y}</b>\n"
             f"✅ Kelgan: {tot['came']}  •  ⏰ Kechikkan: {tot['late']}  •  ❌ Kelmagan: {tot['absent']}\n"
-            f"🚶 Hududdan chiqqan: {tot['left']}  •  💤 Dam olishda: {tot['off']}\n")
-    legend = "\n\n<i>🚶 hududdan chiqish • 📡 jonli kuzatuv • ✏️ admin tahriri • 🤖 avtomatik chiqish</i>"
+            f"💤 Dam olishda: {tot['off']}\n")
+    legend = "\n\n<i>🙂 Face ID orqali • ✏️ admin tahriri</i>"
     parts = split_text(head + "\n".join(blocks or ["\nXodimlar yo'q."]) + legend)
     for i, part in enumerate(parts):
         kb = ikb([[("✏️ Keldi-ketdini tahrirlash", "edpick")]]) if i == len(parts) - 1 else None
@@ -1395,15 +1563,6 @@ def build_excel(d1: date, d2: date) -> bytes:
                           "ORDER BY building_id, full_name").fetchall()
     recs = {(r["user_id"], r["day"]): r for r in db.execute(
         "SELECT * FROM attendance WHERE day BETWEEN ? AND ?", (d1.isoformat(), d2.isoformat()))}
-    zones = db.execute("SELECT z.*, t.full_name, t.building_id FROM zone_events z JOIN teachers t ON t.user_id=z.user_id "
-                       "WHERE z.day BETWEEN ? AND ? ORDER BY z.day, t.building_id, t.full_name, z.left_at",
-                       (d1.isoformat(), d2.isoformat())).fetchall()
-    zstat = {}
-    for z in zones:
-        mins = (hm_to_minutes(z["back_at"]) - hm_to_minutes(z["left_at"])) if z["back_at"] else 0
-        s = zstat.setdefault((z["user_id"], z["day"]), [0, 0])
-        s[0] += 1
-        s[1] += max(0, mins)
     days = [d1 + timedelta(i) for i in range((d2 - d1).days + 1)]
 
     wb = Workbook()
@@ -1412,7 +1571,7 @@ def build_excel(d1: date, d2: date) -> bytes:
     head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="2F5597")
     red, yellow, green = (PatternFill("solid", fgColor=c) for c in ("F8CBAD", "FFE699", "C6EFCE"))
     ws.append(["Sana", "Bino", "F.I.Sh", "Jadval", "Kelgan", "Ketgan", "Ishlagan (soat:daq)", "Kechikish (daq)",
-               "Hududdan chiqish (marta)", "Tashqarida (daq)", "Jonli kuzatuv", "Holat"])
+               "Face ID", "Holat"])
     summary = {}
     for day in days:
         for t in teachers:
@@ -1422,45 +1581,35 @@ def build_excel(d1: date, d2: date) -> bytes:
                 continue
             bn = bnames.get(t["building_id"], "—")
             h = hours_for(uid, day)
-            zs = zstat.get((uid, day.isoformat()), [0, 0])
             s = summary.setdefault((t["building_id"] or 0, bn, t["full_name"]), [0, 0, 0, 0, 0, 0])
             if r and r["check_in"]:
                 late = late_minutes(r["check_in"], h[0] if h else None)
                 status = ("Kechikdi" if late else "Keldi") + ("; erta ketdi" if r["early_exit"] else "") \
                     + ("" if r["check_out"] else "; chiqish qayd etilmagan") \
-                    + ("; admin tahriri" if r["edited"] == 1 else "") + ("; avtomatik chiqish" if r["edited"] == 2 else "")
+                    + ("; admin tahriri" if r["edited"] == 1 else "")
                 ws.append([day.strftime("%d.%m.%Y"), bn, t["full_name"], fmt_hours(h), r["check_in"][:5],
                            r["check_out"][:5] if r["check_out"] else "", worked(r["check_in"], r["check_out"]),
-                           late or "", zs[0] or "", zs[1] or "", "Ha" if r["live"] else "Yo'q", status])
+                           late or "", "Ha" if r["face_dist"] is not None else "Yo'q", status])
                 s[0] += 1
                 s[2] += 1 if late else 0
                 s[3] += r["early_exit"]
-                s[5] += zs[0]
                 if r["check_out"]:
                     s[4] += max(0, hm_to_minutes(r["check_out"]) - hm_to_minutes(r["check_in"]))
-                ws.cell(ws.max_row, 12).fill = yellow if (late or r["early_exit"] or zs[0]) else green
+                ws.cell(ws.max_row, 10).fill = yellow if (late or r["early_exit"]) else green
             elif h and day <= today:
                 ws.append([day.strftime("%d.%m.%Y"), bn, t["full_name"], fmt_hours(h),
-                           "", "", "", "", "", "", "", "Kelmadi"])
-                ws.cell(ws.max_row, 12).fill = red
+                           "", "", "", "", "", "Kelmadi"])
+                ws.cell(ws.max_row, 10).fill = red
                 s[1] += 1
 
     ws2 = wb.create_sheet("Umumiy")
     ws2.append([f"Davr: {d1:%d.%m.%Y} – {d2:%d.%m.%Y}"])
     ws2.append(["Bino", "F.I.Sh", "Kelgan kunlar", "Kelmagan kunlar", "Kechikishlar", "Erta ketishlar",
-                "Hududdan chiqishlar", "Jami ishlagan (soat)"])
+                "Jami ishlagan (soat)"])
     for (_, bn, name), s in sorted(summary.items()):
-        ws2.append([bn, name, s[0], s[1], s[2], s[3], s[5], round(s[4] / 60, 1)])
+        ws2.append([bn, name, s[0], s[1], s[2], s[3], round(s[4] / 60, 1)])
 
-    ws3 = wb.create_sheet("Hududdan chiqishlar")
-    ws3.append(["Sana", "Bino", "F.I.Sh", "Chiqdi", "Qaytdi", "Tashqarida (daq)", "Eng uzoq masofa (m)"])
-    for z in zones:
-        mins = (hm_to_minutes(z["back_at"]) - hm_to_minutes(z["left_at"])) if z["back_at"] else ""
-        ws3.append([date.fromisoformat(z["day"]).strftime("%d.%m.%Y"), bnames.get(z["building_id"], "—"),
-                    z["full_name"], z["left_at"][:5], z["back_at"][:5] if z["back_at"] else "qaytmagan",
-                    mins, round(z["max_dist"] or 0)])
-
-    for sheet, hrow in ((ws, 1), (ws2, 2), (ws3, 1)):
+    for sheet, hrow in ((ws, 1), (ws2, 2)):
         for cell in sheet[hrow]:
             cell.font, cell.fill = head_font, head_fill
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -1501,7 +1650,7 @@ async def reminder_loop():
                 if now_minutes() >= hm_to_minutes(h[1]) + 15:
                     reminded.add((uid, day))
                     await safe_send(uid, f"🔔 Ish vaqtingiz ({h[1]}) tugadi. Binodan chiqishda "
-                                         f"<b>{BTN_LOC}</b> tugmasini bosib, chiqishni tasdiqlang.",
+                                         f"<b>{BTN_FACE}</b> tugmasi orqali chiqishni qayd eting.",
                                     reply_markup=teacher_kb)
         except Exception as e:
             log.warning("Eslatma xatosi: %s", e)
@@ -1513,7 +1662,8 @@ async def fallback(m: Message):
     if is_admin(m.from_user.id):
         await m.answer("Menyudan tanlang 👇", reply_markup=admin_kb)
     elif (t := get_teacher(m.from_user.id)) and t["status"] == "active":
-        await m.answer(f"Kirish/chiqish uchun <b>{BTN_LOC}</b> tugmasini bosing 👇", reply_markup=teacher_kb)
+        await m.answer(f"Kirish/chiqish uchun <b>{BTN_FACE}</b> tugmasini bosing 👇\n"
+                       f"<i>(Joylashuv yuborish endi kerak emas — hammasi Face ID ichida.)</i>", reply_markup=teacher_kb)
     else:
         await m.answer("Boshlash uchun /start ni bosing.")
 
@@ -1522,12 +1672,19 @@ async def main():
     global bot
     if not BOT_TOKEN or not ADMIN_IDS:
         raise SystemExit("❗ BOT_TOKEN va ADMIN_IDS ni to'ldiring (.env yoki Railway Variables).")
+    if not WEBAPP_URL.startswith("https://"):
+        raise SystemExit("❗ WEBAPP_URL ni to'ldiring: Mini App uchun ochiq HTTPS manzil kerak "
+                         "(masalan, https://xxxx.up.railway.app). README ga qarang.")
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
     dp.include_router(router)
+    runner = await start_web_server()
     asyncio.create_task(reminder_loop())
-    log.info("Bot ishga tushdi")
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    log.info("Bot ishga tushdi (Mini App: %s)", webapp_url())
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
